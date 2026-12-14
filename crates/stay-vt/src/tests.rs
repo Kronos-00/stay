@@ -1980,3 +1980,116 @@ fn test_qa114_many_consecutive_sync_frames_iterative_no_stack_overflow() {
     }
 }
 
+// #135 (fatal, closes #11): Exact 64 KiB (`MAX_PENDING_PARSER_BYTES == 65536`) boundary when
+// `0x1b` arrives in `ParserState::String` (DCS/APC/SOS/PM) or `ParserState::Osc` must never drop
+// `0x1b` from `snapshot_tail()`. Verifies 4-way equality across:
+//   native alacritty_terminal == snapshot + live == origin 2nd snapshot == replay 2nd snapshot.
+#[test]
+fn test_qa135_exact_64kib_boundary_string_esc_all_introducers() {
+    let introducers: &[(&str, &[u8])] = &[
+        ("dcs", b"\x1bP"),
+        ("apc", b"\x1b_"),
+        ("sos", b"\x1bX"),
+        ("pm", b"\x1b^"),
+    ];
+    let lengths: &[usize] = &[65_533, 65_534, 65_535, 66_000];
+    let suffixes: &[(&str, &[u8], Color)] = &[
+        ("st_ok", b"\\OK", Color::Named(NamedColor::Foreground)),
+        ("csi_red_ok", b"[31mOK", Color::Named(NamedColor::Red)),
+        ("double_esc_red_ok", b"\x1b[31mOK", Color::Named(NamedColor::Red)),
+    ];
+
+    for &(intro_name, intro) in introducers {
+        for &len in lengths {
+            let mut prefix = Vec::with_capacity(1 + intro.len() + len + 1);
+            prefix.push(b'A');
+            prefix.extend_from_slice(intro);
+            prefix.resize(1 + intro.len() + len, b'x');
+            prefix.push(0x1b);
+
+            for &(suf_name, suffix, expected_ok_fg) in suffixes {
+                let label = format!("qa135_{intro_name}_len{len}_{suf_name}");
+
+                let mut origin = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+                origin.process_output(&prefix);
+                let snap1 = origin.serialize_snapshot();
+                assert_eq!(snap1, origin.serialize_snapshot(), "{label}: snap1 idempotency");
+
+                let mut replay = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+                replay.process_output(&snap1);
+
+                origin.process_output(suffix);
+                replay.process_output(suffix);
+
+                let (native, _) = run_native_alacritty(20, 4, &[&prefix, suffix]);
+
+                assert_eq!(line_text(&origin, 0), "AOK", "{label}: origin text");
+                assert_eq!(line_text(&replay, 0), "AOK", "{label}: replay text");
+                assert_eq!(
+                    replay.term.grid()[Line(0)][Column(1)].fg,
+                    expected_ok_fg,
+                    "{label}: OK fg color"
+                );
+                assert_matches_native(&origin, &native, &format!("{label}_origin"));
+                assert_matches_native(&replay, &native, &format!("{label}_replay"));
+
+                // Verify origin 2nd snapshot == replay 2nd snapshot == native
+                let origin_snap2 = origin.serialize_snapshot();
+                let replay_snap2 = replay.serialize_snapshot();
+                let mut origin_r2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+                origin_r2.process_output(&origin_snap2);
+                let mut replay_r2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+                replay_r2.process_output(&replay_snap2);
+
+                assert_grids_equal(&origin_r2, &replay_r2, &format!("{label}_second_snaps"));
+                assert_modes_equal(&origin_r2, &replay_r2, &format!("{label}_second_snaps"));
+                assert_matches_native(&origin_r2, &native, &format!("{label}_origin_r2"));
+                assert_matches_native(&replay_r2, &native, &format!("{label}_replay_r2"));
+            }
+        }
+    }
+
+    // Also verify OSC (`\x1b]2;`, 4-byte introducer) around exact 64 KiB boundary:
+    // 65531 (buf=65535), 65532 (buf=65536 exact full), 65533 (DiscardOsc), 65534 (DiscardOsc).
+    for &len in &[65_531usize, 65_532, 65_533, 65_534] {
+        let mut prefix = Vec::with_capacity(5 + len + 1);
+        prefix.extend_from_slice(b"A\x1b]2;");
+        prefix.resize(5 + len, b'x');
+        prefix.push(0x1b);
+
+        for &(suf_name, suffix, expected_ok_fg) in suffixes {
+            let label = format!("qa135_osc_len{len}_{suf_name}");
+
+            let mut origin = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+            origin.process_output(&prefix);
+            let snap1 = origin.serialize_snapshot();
+            assert_eq!(snap1, origin.serialize_snapshot(), "{label}: snap1 idempotency");
+
+            let mut replay = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+            replay.process_output(&snap1);
+
+            origin.process_output(suffix);
+            replay.process_output(suffix);
+
+            let (native, _) = run_native_alacritty(20, 4, &[&prefix, suffix]);
+
+            assert_eq!(line_text(&origin, 0), "AOK", "{label}: origin text");
+            assert_eq!(line_text(&replay, 0), "AOK", "{label}: replay text");
+            assert_eq!(
+                replay.term.grid()[Line(0)][Column(1)].fg,
+                expected_ok_fg,
+                "{label}: OK fg color"
+            );
+            assert_matches_native(&origin, &native, &format!("{label}_origin"));
+            assert_matches_native(&replay, &native, &format!("{label}_replay"));
+
+            let mut origin_r2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+            origin_r2.process_output(&origin.serialize_snapshot());
+            let mut replay_r2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+            replay_r2.process_output(&replay.serialize_snapshot());
+            assert_grids_equal(&origin_r2, &replay_r2, &format!("{label}_second_snaps"));
+            assert_matches_native(&replay_r2, &native, &format!("{label}_replay_r2"));
+        }
+    }
+}
+

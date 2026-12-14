@@ -246,8 +246,16 @@ impl PendingParserBuffer {
                 0x1b => {
                     if self.buf.len() < MAX_PENDING_PARSER_BYTES {
                         self.buf.push(0x1b);
+                        self.state = ParserState::StringEsc;
+                    } else {
+                        // At exact 64 KiB boundary (`buf.len() == MAX_PENDING_PARSER_BYTES`),
+                        // `vte 0.15.0`'s VT500 `anywhere` rule immediately exits DCS/APC/SOS/PM
+                        // into `State::Escape` on `0x1b`. Keep the lone `0x1b` and transition to
+                        // `Escape` so `snapshot_tail()` emits `b"\x1b"` in exact lockstep with `vte`.
+                        self.buf.clear();
+                        self.buf.push(0x1b);
+                        self.state = ParserState::Escape;
                     }
-                    self.state = ParserState::StringEsc;
                     GuardStep::Forward
                 }
                 // Never treat 0x9c or any byte >= 0x80 as ST; preserve full UTF-8 payload.
