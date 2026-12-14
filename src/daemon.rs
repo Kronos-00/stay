@@ -742,6 +742,7 @@ fn run_daemon_inner(
         created_at,
         sock_dev: sock_inode.map(|(d, _)| d),
         sock_ino: sock_inode.map(|(_, i)| i),
+        sock_ref: lock.sock_ref().map(str::to_string),
     }) {
         let _ = pty::kill_process_group(child_pgid, libc::SIGKILL);
         cleanup_signals();
