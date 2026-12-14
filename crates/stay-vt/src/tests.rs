@@ -146,6 +146,10 @@ fn assert_modes_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
     );
     assert_eq!(a.sidecar.title, b.sidecar.title, "{label}: title mismatch");
     assert_eq!(
+        a.sidecar.title_stack, b.sidecar.title_stack,
+        "{label}: title_stack mismatch"
+    );
+    assert_eq!(
         a.cleanup_state(),
         b.cleanup_state(),
         "{label}: cleanup_state mismatch"
@@ -870,11 +874,12 @@ fn test_render_detach_cleanup_known_and_unknown_and_replay() {
     assert!(dirty.term.mode().contains(TermMode::LINE_WRAP));
     assert!(!dirty.term.mode().contains(TermMode::ORIGIN));
 
-    // None (unknown/crash fallback) MUST use ?1047l and NEVER ?1049l
+    // None (unknown/crash fallback) emits ?1049l + ?1047l so both native alacritty_terminal
+    // (which ignores ?1047l) and ?1047-only terminals exit Alt Screen cleanly.
     let fallback = ShadowTerminal::render_detach_cleanup(None);
     let fallback_str = String::from_utf8(fallback.clone()).unwrap();
+    assert!(fallback_str.contains("\x1b[?1049l"));
     assert!(fallback_str.contains("\x1b[?1047l"));
-    assert!(!fallback_str.contains("\x1b[?1049l"));
     assert!(fallback_str.contains("\x1b[<99u"));
     assert!(fallback_str.contains("\x1b[?2026l"));
     assert!(fallback_str.contains("\x1b[0m\x1b[?6l\x1b[?7h\x1b[0 q\x1b[?25h"));
@@ -1417,5 +1422,253 @@ fn test_qa24_and_qa35_bounded_zerowidth_osc_and_dimensions() {
     assert!(st.resize(1024, 256));
     assert_eq!(st.stats().cols, 1024);
     assert_eq!(st.stats().rows, 256);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Codex QA v2 Re-Verification Remaining 5 Objections (#73, #77, #78, #79, #80)
+// ---------------------------------------------------------------------------
+
+// #73 (fatal): UTF-8 trailing byte 0x9c (e.g. '东' = E4 B8 9C) inside unclosed OSC/DCS/APC/PM/SOS
+// must NEVER be misclassified as 8-bit C1 ST.
+#[test]
+fn test_qa73_utf8_0x9c_inside_unclosed_osc_and_strings() {
+    // Exact QA counterexample: prefix `\x1b]2;东` (ends in 0x9c), suffix `abc\x07Z`
+    assert_eq!("东".as_bytes(), &[0xe4, 0xb8, 0x9c]);
+    let (_, replay) = assert_cutover_equiv(
+        20,
+        4,
+        "\x1b]2;东".as_bytes(),
+        b"abc\x07Z",
+        "qa73_osc2_utf8_0x9c",
+    );
+    assert_eq!(replay.stats().title.as_deref(), Some("东abc"));
+    assert_eq!(line_text(&replay, 0), "Z");
+
+    // OSC 8 hyperlink URI containing '东' (0x9c) split right after '东'
+    let (_, replay_osc8) = assert_cutover_equiv(
+        20,
+        4,
+        "\x1b]8;id=l1;https://ex.com/东".as_bytes(),
+        b"/p\x1b\\LINK\x1b]8;;\x1b\\",
+        "qa73_osc8_utf8_0x9c",
+    );
+    assert_eq!(line_text(&replay_osc8, 0), "LINK");
+    let link = replay_osc8.term.grid()[Line(0)][Column(0)]
+        .hyperlink()
+        .expect("OSC 8 link with 0x9c byte must survive");
+    assert_eq!(link.uri(), "https://ex.com/东/p");
+
+    // DCS / APC / PM / SOS containing '东' (0x9c) must not prematurely terminate on 0x9c
+    for (name, prefix) in [
+        ("dcs", "\x1bP东".as_bytes()),
+        ("apc", "\x1b_东".as_bytes()),
+        ("pm", "\x1b^东".as_bytes()),
+        ("sos", "\x1bX东".as_bytes()),
+    ] {
+        let (_, r) = assert_cutover_equiv(
+            20,
+            4,
+            prefix,
+            b"tail\x1b\\OK",
+            &format!("qa73_{name}_utf8_0x9c"),
+        );
+        assert_eq!(line_text(&r, 0), "OK");
+    }
+}
+
+// #79 (fatal): Native unwrapped `alacritty_terminal::Term<VoidListener> + Processor<StdSyncHandler>`
+// must cleanly exit Alt Screen and disable mouse/paste/focus when fed `render_detach_cleanup`
+// during an unclosed `?2026h` sync frame (and for `None` fallback).
+#[test]
+fn test_qa79_native_alacritty_term_cleanup_during_sync_and_unknown() {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::{Config, Term};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    #[derive(Clone, Copy)]
+    struct Dims(usize, usize);
+    impl Dimensions for Dims {
+        fn total_lines(&self) -> usize {
+            self.1
+        }
+        fn screen_lines(&self) -> usize {
+            self.1
+        }
+        fn columns(&self) -> usize {
+            self.0
+        }
+    }
+
+    let payload = b"shell$ \x1b[?2026h\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?1h\x1b[>2u";
+
+    // Case A: Some(v.cleanup_state()) with sync_output == true
+    let mut shadow = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(20));
+    shadow.process_output(payload);
+    assert!(shadow.cleanup_state().sync_output);
+    let cleanup_some = ShadowTerminal::render_detach_cleanup(Some(shadow.cleanup_state()));
+
+    let mut native = Term::new(
+        Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        },
+        &Dims(40, 10),
+        VoidListener,
+    );
+    let mut proc = Processor::<StdSyncHandler>::new();
+    proc.advance(&mut native, payload);
+    proc.advance(&mut native, &cleanup_some);
+
+    let m = *native.mode();
+    assert!(!m.contains(TermMode::ALT_SCREEN), "native Term stuck in ALT_SCREEN");
+    assert!(!m.intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE | TermMode::UTF8_MOUSE));
+    assert!(!m.contains(TermMode::BRACKETED_PASTE));
+    assert!(!m.contains(TermMode::FOCUS_IN_OUT));
+    assert!(!m.contains(TermMode::APP_CURSOR));
+    assert!(!m.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+    assert!(m.contains(TermMode::SHOW_CURSOR));
+
+    // Case B: None fallback on native Term
+    let mut native2 = Term::new(
+        Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        },
+        &Dims(40, 10),
+        VoidListener,
+    );
+    let mut proc2 = Processor::<StdSyncHandler>::new();
+    proc2.advance(&mut native2, payload);
+    proc2.advance(&mut native2, &ShadowTerminal::render_detach_cleanup(None));
+
+    let m2 = *native2.mode();
+    assert!(!m2.contains(TermMode::ALT_SCREEN), "native Term2 stuck in ALT_SCREEN");
+    assert!(!m2.intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE | TermMode::UTF8_MOUSE));
+    assert!(!m2.contains(TermMode::BRACKETED_PASTE));
+    assert!(!m2.contains(TermMode::FOCUS_IN_OUT));
+    assert!(!m2.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+    assert!(m2.contains(TermMode::SHOW_CURSOR));
+}
+
+// #80 (fatal): Unclosed 12 MiB OSC flood must NOT grow vte's `osc_raw` unboundedly and must
+// recover cleanly once terminated (both normal and inside `?2026h`).
+// Note: isolated-process VmRSS verification lives in `tests/rss_overlong_osc.rs`.
+#[test]
+fn test_qa80_overlong_unclosed_osc_12mb_bounded_memory_and_recovery() {
+    let mut st = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(0));
+    let chunk = vec![b'x'; 64 * 1024];
+
+    // Feed 12 MiB unclosed OSC 2 without BEL
+    st.process_output(b"\x1b]2;");
+    for _ in 0..192 {
+        st.process_output(&chunk);
+    }
+    assert!(st.pending_parser.is_discarding());
+    assert!(st.pending_parser.as_bytes().is_empty());
+
+    // Snapshot stays small (aborted overlong OSC is not buffered into snapshot)
+    let snap = st.serialize_snapshot();
+    assert!(
+        snap.len() < 1024,
+        "snapshot after 12 MiB unclosed OSC must stay compact, got {} B",
+        snap.len()
+    );
+
+    // Terminate with BEL + normal output + new valid OSC 2 title
+    st.process_output(b"\x07HELLO\x1b]2;clean-title\x07");
+    assert!(!st.pending_parser.is_discarding());
+    assert_eq!(line_text(&st, 0), "HELLO");
+    assert_eq!(st.stats().title.as_deref(), Some("clean-title"));
+
+    // 12 MiB unclosed OSC inside `?2026h` sync frame stays bounded and recovers cleanly
+    st.process_output(b"\x1b[?2026h\x1b]2;");
+    for _ in 0..192 {
+        st.process_output(&chunk);
+    }
+    assert!(st.pending_parser.is_discarding());
+    assert!(st.sync_buffer.is_empty());
+    st.process_output(b"\x07\x1b[?2026l\r\nWORLD");
+    assert_eq!(line_text(&st, 1), "WORLD");
+
+    // Overlong OSC aborted by `ESC [` starts a new valid CSI sequence cleanly
+    st.process_output(b"\x1b]2;");
+    for _ in 0..4 {
+        st.process_output(&chunk);
+    }
+    st.process_output(b"\x1b[31mRED");
+    assert_eq!(line_text(&st, 1), "WORLDRED");
+    assert_eq!(
+        st.term.grid()[Line(1)][Column(5)].fg,
+        Color::Named(NamedColor::Red)
+    );
+}
+
+// #77 (limiting): Window title stack (`CSI 22 t` / `CSI 23 t`) survives snapshot round-trip
+#[test]
+fn test_qa77_title_stack_push_pop_round_trip() {
+    // Exact QA counterexample: `\x1b]2;A\x07\x1b[22t\x1b]2;B\x07` -> snapshot -> `\x1b[23t` -> `A`
+    let (_, replay) = assert_cutover_equiv(
+        20,
+        4,
+        b"\x1b]2;A\x07\x1b[22t\x1b]2;B\x07",
+        b"\x1b[23t",
+        "qa77_title_stack_single_pop",
+    );
+    assert_eq!(replay.stats().title.as_deref(), Some("A"));
+
+    // Multi-level title stack: push A, push B, set C -> pop -> B -> pop -> A
+    let (mut origin, mut replay2) = assert_cutover_equiv(
+        20,
+        4,
+        b"\x1b]2;A\x07\x1b[22t\x1b]2;B\x07\x1b[22t\x1b]2;C\x07",
+        b"\x1b[23t",
+        "qa77_title_stack_multi_pop1",
+    );
+    assert_eq!(replay2.stats().title.as_deref(), Some("B"));
+    origin.process_output(b"\x1b[23t");
+    replay2.process_output(b"\x1b[23t");
+    assert_modes_equal(&origin, &replay2, "qa77_title_stack_multi_pop2");
+    assert_eq!(replay2.stats().title.as_deref(), Some("A"));
+}
+
+// #78 (limiting): `?47`-preserved inactive alt screen survives reconnect while on Primary
+#[test]
+fn test_qa78_preserved_alt47_grid_survives_primary_reconnect() {
+    // Exact QA counterexample: `\x1b[?47h\x1b[HKEEP\x1b[?47l` -> reconnect on Primary -> `\x1b[?47h`
+    let (_, replay) = assert_cutover_equiv(
+        20,
+        4,
+        b"\x1b[?47h\x1b[HKEEP\x1b[?47l",
+        b"\x1b[?47h",
+        "qa78_preserved_alt47_minimal",
+    );
+    assert!(replay.stats().alt_screen);
+    assert_eq!(line_text(&replay, 0), "KEEP");
+
+    // Combined with Primary scrollback + Primary content: reconnect on Primary -> enter ?47h -> exit ?47l
+    let mut prefix = String::new();
+    for i in 0..8 {
+        prefix.push_str(&format!("p-{i:02}\r\n"));
+    }
+    prefix.push_str("PRIM_CUR\x1b[?47h\x1b[1;1HALT_KEEP_47\x1b[3;2HLINE3\x1b[?47l");
+
+    let (mut origin, mut replay2) = assert_cutover_equiv(
+        20,
+        4,
+        prefix.as_bytes(),
+        b"\x1b[?47h",
+        "qa78_preserved_alt47_with_primary_scrollback_enter",
+    );
+    assert!(replay2.stats().alt_screen);
+    assert_eq!(line_text(&replay2, 0), "ALT_KEEP_47");
+    assert_eq!(line_text(&replay2, 2), " LINE3");
+
+    origin.process_output(b"\x1b[?47l");
+    replay2.process_output(b"\x1b[?47l");
+    assert_grids_equal(&origin, &replay2, "qa78_preserved_alt47_back_to_primary");
+    assert_modes_equal(&origin, &replay2, "qa78_preserved_alt47_back_to_primary");
+    assert_eq!(replay2.stats().history_lines, 5);
+    assert_eq!(line_text(&replay2, -5), "p-00");
+    assert_eq!(line_text(&replay2, 3), "PRIM_CUR");
 }
 

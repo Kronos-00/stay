@@ -1,12 +1,35 @@
 //! Bounded byte-level tracker for incomplete trailing UTF-8 / ESC / CSI / OSC / DCS / APC / PM / SOS
-//! sequences in the committed PTY byte stream.
+//! sequences in the committed PTY byte stream, plus overlong unclosed control-string guarding.
 //!
-//! Used during snapshot cutover so a client attaching mid-sequence receives the exact trailing
-//! unfinished bytes right after the snapshot's `\x1b[?2026l`, allowing subsequent live bytes to
-//! complete the sequence identically to a direct passthrough terminal.
+//! Strictly follows `vte 0.15.0`'s UTF-8 parser semantics:
+//! - `Ground` is only left via 7-bit `ESC` (`0x1b`) or UTF-8 multibyte lead bytes; single bytes in
+//!   `0x80..=0x9f` (including `0x9c`, which appears as a UTF-8 continuation byte in e.g. `东` = `E4 B8 9C`)
+//!   are NEVER treated as 8-bit C1 control characters or ST.
+//! - Tracks overlong unclosed OSC / DCS / APC / PM / SOS strings exceeding `MAX_PENDING_PARSER_BYTES`
+//!   (64 KiB) so the caller can abort `vte`'s internal `osc_raw: Vec<u8>` via `CAN` (`0x18`) and
+//!   discard remaining bytes with zero memory growth until the string terminates.
 
-/// Maximum number of raw trailing incomplete parser bytes retained (64 KiB).
+/// Maximum number of raw trailing incomplete parser bytes retained (64 KiB), and maximum
+/// byte length allowed for a single OSC / DCS / APC / PM / SOS control string before aborting
+/// `vte`'s internal buffer.
 pub(crate) const MAX_PENDING_PARSER_BYTES: usize = 64 * 1024;
+
+/// Action returned when inspecting a committed byte against the parser/string-length tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardStep {
+    /// Forward this byte normally to `vte::ansi::Processor`.
+    Forward,
+    /// Current unclosed OSC / DCS / APC / PM / SOS just exceeded `MAX_PENDING_PARSER_BYTES`:
+    /// caller MUST feed `0x18` (`CAN`) with a no-op handler to abort `vte`'s internal buffer,
+    /// discard this byte, and stay in discard mode until terminated.
+    AbortAndDiscard,
+    /// Currently discarding an overlong control string: drop this byte without calling `vte`.
+    Discard,
+    /// An `ESC` inside an overlong discarded control string was followed by a non-`\` byte `b`,
+    /// terminating the discarded string and starting a fresh `ESC <b>` sequence that must be
+    /// forwarded to `vte` now.
+    ResumeWithEscAndByte,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ParserState {
@@ -21,13 +44,19 @@ enum ParserState {
     EscapeIntermediate,
     Csi,
     Osc,
-    OscEsc,
     String, // DCS / SOS / PM / APC
     StringEsc,
+    /// Discarding remaining bytes of an overlong (> 64 KiB) OSC string until BEL / ST / CAN / SUB / ESC.
+    DiscardOsc,
+    DiscardOscEsc,
+    /// Discarding remaining bytes of an overlong (> 64 KiB) DCS / SOS / PM / APC string until ST / CAN / SUB / ESC.
+    DiscardString,
+    DiscardStringEsc,
 }
 
-/// Thin bounded state machine mirroring `vte::Parser` + UTF-8 framing to retain only the
-/// currently unclosed trailing sequence bytes (empty whenever the parser is in `Ground`).
+/// Thin bounded state machine mirroring `vte 0.15.0`'s parser + UTF-8 framing to:
+/// 1. Retain incomplete trailing sequence bytes (empty whenever in `Ground` or discarding).
+/// 2. Detect and safely abort/discard overlong unclosed OSC / DCS / APC / PM / SOS strings.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PendingParserBuffer {
     state: ParserState,
@@ -40,9 +69,43 @@ impl PendingParserBuffer {
         &self.buf
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_ground(&self) -> bool {
+        self.state == ParserState::Ground
+    }
+
+    #[inline]
+    pub(crate) fn is_discarding(&self) -> bool {
+        matches!(
+            self.state,
+            ParserState::DiscardOsc
+                | ParserState::DiscardOscEsc
+                | ParserState::DiscardString
+                | ParserState::DiscardStringEsc
+        )
+    }
+
+    /// Fast-skip helper when already inside `DiscardOsc` or `DiscardString`:
+    /// returns how many leading bytes of `slice` can be discarded immediately without state change.
+    #[inline]
+    pub(crate) fn fast_discard_len(&self, slice: &[u8]) -> usize {
+        match self.state {
+            ParserState::DiscardOsc => slice
+                .iter()
+                .position(|&b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b))
+                .unwrap_or(slice.len()),
+            ParserState::DiscardString => slice
+                .iter()
+                .position(|&b| matches!(b, 0x18 | 0x1a | 0x1b))
+                .unwrap_or(slice.len()),
+            _ => 0,
+        }
     }
 
     #[inline]
@@ -58,17 +121,14 @@ impl PendingParserBuffer {
         }
     }
 
-    #[inline]
-    pub(crate) fn feed_slice(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.push_byte(b);
-        }
-    }
-
-    /// Advance the state machine by a single committed byte.
-    pub(crate) fn push_byte(&mut self, b: u8) {
+    /// Advance the state machine by a single committed byte and report how the caller
+    /// should route it to `vte::ansi::Processor`.
+    pub(crate) fn step_byte(&mut self, b: u8) -> GuardStep {
         match self.state {
-            ParserState::Ground => self.handle_ground(b),
+            ParserState::Ground => {
+                self.handle_ground(b);
+                GuardStep::Forward
+            }
             ParserState::Utf8 {
                 needed,
                 min_next,
@@ -76,7 +136,6 @@ impl PendingParserBuffer {
             } => {
                 if b >= min_next && b <= max_next {
                     if needed <= 1 {
-                        // Valid multi-byte UTF-8 character completed.
                         self.reset();
                     } else {
                         self.push_bounded(b);
@@ -91,59 +150,90 @@ impl PendingParserBuffer {
                     self.reset();
                     self.handle_ground(b);
                 }
+                GuardStep::Forward
             }
-            ParserState::Escape => self.handle_escape(b, false),
-            ParserState::EscapeIntermediate => self.handle_escape(b, true),
-            ParserState::Csi => match b {
-                0x18 | 0x1a => self.reset(),
-                0x1b => {
-                    self.buf.clear();
-                    self.push_bounded(0x1b);
-                    self.state = ParserState::Escape;
+            ParserState::Escape => {
+                self.handle_escape(b, false);
+                GuardStep::Forward
+            }
+            ParserState::EscapeIntermediate => {
+                self.handle_escape(b, true);
+                GuardStep::Forward
+            }
+            ParserState::Csi => {
+                match b {
+                    0x18 | 0x1a => self.reset(),
+                    0x1b => {
+                        self.buf.clear();
+                        self.push_bounded(0x1b);
+                        self.state = ParserState::Escape;
+                    }
+                    // C0 controls execute immediately inside CSI without terminating it; DEL ignored.
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
+                    0x20..=0x3f => self.push_bounded(b),
+                    // CSI final byte completes the sequence.
+                    0x40..=0x7e => self.reset(),
+                    // Bytes >= 0x80 are ignored by vte's `anywhere` inside CSI.
+                    _ => {}
                 }
-                // C0 controls execute immediately inside CSI without terminating it; DEL is ignored.
-                0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
-                0x20..=0x3f => self.push_bounded(b),
-                // CSI final byte completes the sequence.
-                0x40..=0x7e => self.reset(),
-                _ => self.handle_c1_or_abort(b),
-            },
+                GuardStep::Forward
+            }
             ParserState::Osc => match b {
-                // BEL or 8-bit ST terminates OSC.
-                0x07 | 0x9c => self.reset(),
-                0x18 | 0x1a => self.reset(),
-                0x1b => {
-                    self.push_bounded(0x1b);
-                    self.state = ParserState::OscEsc;
-                }
-                // C0 controls other than BEL/CAN/SUB/ESC are ignored inside OSC in vte.
-                0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => {}
-                _ => self.push_bounded(b),
-            },
-            ParserState::OscEsc => {
-                if b == b'\\' {
-                    // ESC \ (ST) terminates OSC.
+                // BEL, CAN, SUB complete/cancel OSC and return to Ground in vte 0.15.0.
+                0x07 | 0x18 | 0x1a => {
                     self.reset();
-                } else {
-                    // ESC aborted the OSC and started a new Escape sequence.
+                    GuardStep::Forward
+                }
+                // In vte 0.15.0 (`advance_osc_string`), `0x1b` immediately dispatches OSC
+                // (`osc_end`) and transitions straight into `State::Escape` (waiting for `\` of
+                // ST, which is a no-op, or any other escape introducer).
+                0x1b => {
                     self.buf.clear();
                     self.push_bounded(0x1b);
                     self.state = ParserState::Escape;
-                    self.handle_escape(b, false);
+                    GuardStep::Forward
                 }
-            }
+                // C0 controls other than BEL/CAN/SUB/ESC are ignored inside OSC in vte 0.15.0.
+                0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f => GuardStep::Forward,
+                // All other bytes (including UTF-8 continuation bytes like 0x9c!) are OSC payload.
+                _ => {
+                    if self.buf.len() >= MAX_PENDING_PARSER_BYTES {
+                        self.buf.clear();
+                        self.state = ParserState::DiscardOsc;
+                        GuardStep::AbortAndDiscard
+                    } else {
+                        self.buf.push(b);
+                        GuardStep::Forward
+                    }
+                }
+            },
             ParserState::String => match b {
-                // 8-bit ST or CAN/SUB terminates DCS/SOS/PM/APC.
-                0x9c | 0x18 | 0x1a => self.reset(),
-                0x1b => {
-                    self.push_bounded(0x1b);
-                    self.state = ParserState::StringEsc;
+                0x18 | 0x1a => {
+                    self.reset();
+                    GuardStep::Forward
                 }
-                _ => self.push_bounded(b),
+                0x1b => {
+                    if self.buf.len() < MAX_PENDING_PARSER_BYTES {
+                        self.buf.push(0x1b);
+                    }
+                    self.state = ParserState::StringEsc;
+                    GuardStep::Forward
+                }
+                // Never treat 0x9c or any byte >= 0x80 as ST; preserve full UTF-8 payload.
+                _ => {
+                    if self.buf.len() >= MAX_PENDING_PARSER_BYTES {
+                        self.buf.clear();
+                        self.state = ParserState::DiscardString;
+                        GuardStep::AbortAndDiscard
+                    } else {
+                        self.buf.push(b);
+                        GuardStep::Forward
+                    }
+                }
             },
             ParserState::StringEsc => {
                 if b == b'\\' {
-                    // ESC \ (ST) terminates DCS/SOS/PM/APC.
+                    // ESC \ (ST) terminates DCS/SOS/PM/APC cleanly.
                     self.reset();
                 } else {
                     // ESC aborted the string and started a new Escape sequence.
@@ -151,6 +241,55 @@ impl PendingParserBuffer {
                     self.push_bounded(0x1b);
                     self.state = ParserState::Escape;
                     self.handle_escape(b, false);
+                }
+                GuardStep::Forward
+            }
+            ParserState::DiscardOsc => match b {
+                0x07 | 0x18 | 0x1a => {
+                    self.reset();
+                    GuardStep::Discard
+                }
+                0x1b => {
+                    self.state = ParserState::DiscardOscEsc;
+                    GuardStep::Discard
+                }
+                _ => GuardStep::Discard,
+            },
+            ParserState::DiscardOscEsc => {
+                if b == b'\\' {
+                    // ESC \ (ST) closed the discarded OSC.
+                    self.reset();
+                    GuardStep::Discard
+                } else {
+                    // ESC aborted the discarded OSC and starts a real new ESC sequence with `b`.
+                    self.buf.clear();
+                    self.push_bounded(0x1b);
+                    self.state = ParserState::Escape;
+                    self.handle_escape(b, false);
+                    GuardStep::ResumeWithEscAndByte
+                }
+            }
+            ParserState::DiscardString => match b {
+                0x18 | 0x1a => {
+                    self.reset();
+                    GuardStep::Discard
+                }
+                0x1b => {
+                    self.state = ParserState::DiscardStringEsc;
+                    GuardStep::Discard
+                }
+                _ => GuardStep::Discard,
+            },
+            ParserState::DiscardStringEsc => {
+                if b == b'\\' {
+                    self.reset();
+                    GuardStep::Discard
+                } else {
+                    self.buf.clear();
+                    self.push_bounded(0x1b);
+                    self.state = ParserState::Escape;
+                    self.handle_escape(b, false);
+                    GuardStep::ResumeWithEscAndByte
                 }
             }
         }
@@ -163,20 +302,9 @@ impl PendingParserBuffer {
                 self.push_bounded(0x1b);
                 self.state = ParserState::Escape;
             }
-            // 8-bit C1 sequence introducers (match vte/VT500 table).
-            0x90 | 0x98 | 0x9e | 0x9f => {
-                self.push_bounded(b);
-                self.state = ParserState::String;
-            }
-            0x9b => {
-                self.push_bounded(b);
-                self.state = ParserState::Csi;
-            }
-            0x9d => {
-                self.push_bounded(b);
-                self.state = ParserState::Osc;
-            }
             // UTF-8 multibyte lead bytes (RFC 3629 / utf8parse ranges).
+            // Note: 0x80..=0x9f are NOT C1 controls in vte 0.15.0; invalid standalone bytes
+            // immediately emit U+FFFD in Ground.
             0xc2..=0xdf => {
                 self.push_bounded(b);
                 self.state = ParserState::Utf8 {
@@ -233,7 +361,6 @@ impl PendingParserBuffer {
                     max_next: 0x8f,
                 };
             }
-            // Standalone invalid continuation/C1 bytes execute/replace immediately in Ground.
             _ => {}
         }
     }
@@ -264,27 +391,9 @@ impl PendingParserBuffer {
                 self.push_bounded(b);
                 self.state = ParserState::String;
             }
-            // Any other final byte 0x30..=0x7e completes the ESC sequence (including ESC c, ESC 7, ESC ( 0).
+            // Any other final byte 0x30..=0x7e completes the ESC sequence (ESC c, ESC 7, ESC ( 0, ESC \).
             0x30..=0x7e => self.reset(),
-            _ => self.handle_c1_or_abort(b),
-        }
-    }
-
-    fn handle_c1_or_abort(&mut self, b: u8) {
-        self.reset();
-        match b {
-            0x90 | 0x98 | 0x9e | 0x9f => {
-                self.push_bounded(b);
-                self.state = ParserState::String;
-            }
-            0x9b => {
-                self.push_bounded(b);
-                self.state = ParserState::Csi;
-            }
-            0x9d => {
-                self.push_bounded(b);
-                self.state = ParserState::Osc;
-            }
+            // Bytes >= 0x80 are ignored inside Escape in vte 0.15.0.
             _ => {}
         }
     }

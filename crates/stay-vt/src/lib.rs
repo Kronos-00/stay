@@ -11,15 +11,16 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES};
-use alacritty_terminal::vte::ansi::{ModifyOtherKeys, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{Handler, ModifyOtherKeys, Processor, Timeout};
 
 pub use crate::cleanup::DetachCleanupState;
 use crate::handler::{EventCollector, ShadowHandler, SidecarState};
-use crate::parser::PendingParserBuffer;
+use crate::parser::{GuardStep, PendingParserBuffer};
 
 /// Hard upper bound on terminal width (columns) to prevent OOM allocations from hostile resizes.
 pub const MAX_TERM_COLS: u16 = 1024;
@@ -36,9 +37,51 @@ const MAX_SCROLLBACK_LINES: usize = 500_000;
 /// Hard upper bound on raw bytes buffered inside a single unclosed `?2026h` sync frame (1 MiB).
 const MAX_SYNC_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// Maximum time before an unclosed `?2026h` synchronized update is aborted (matches `vte 0.15.0`).
+const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(150);
+
+const BSU_CSI: &[u8; 8] = b"\x1b[?2026h";
+const ESU_CSI: &[u8; 8] = b"\x1b[?2026l";
+
 /// Estimated bytes per scrollback row (`Cell` = 24 B + row metadata overhead).
 const BYTES_PER_CELL: usize = 24;
 const ROW_OVERHEAD_BYTES: usize = 32;
+
+/// No-op `vte::ansi::Handler` used solely when feeding synthetic `CAN` (`0x18`) to abort an
+/// overlong unclosed OSC / DCS / APC / PM / SOS sequence without mutating `Term` or `SidecarState`.
+struct AbortHandler;
+impl Handler for AbortHandler {}
+
+/// Custom `vte::ansi::Timeout` that lets `ShadowTerminal` own `?2026` sync buffering so every
+/// committed and flushed byte passes through our bounded 64 KiB overlong-string guard.
+#[derive(Default)]
+struct ManualSyncTimeout {
+    bsu_triggered: AtomicBool,
+}
+
+impl ManualSyncTimeout {
+    #[inline]
+    fn take_bsu_triggered(&self) -> bool {
+        self.bsu_triggered.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl Timeout for ManualSyncTimeout {
+    #[inline]
+    fn set_timeout(&mut self, _duration: Duration) {
+        self.bsu_triggered.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn clear_timeout(&mut self) {
+        self.bsu_triggered.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn pending_timeout(&self) -> bool {
+        false
+    }
+}
 
 /// Terminal dimensions in columns and visible rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,26 +167,21 @@ fn make_term_config(scrolling_history: usize) -> Config {
     }
 }
 
-/// Heuristic check: could `bytes` (possibly combined with `pending_parser` tail) trigger `?2026`?
-fn might_touch_sync_update(bytes: &[u8], pending_parser: &PendingParserBuffer) -> bool {
-    if !pending_parser.is_empty() {
-        let tail = pending_parser.as_bytes();
-        // Could be a partial `\x1b[?2026` CSI sequence waiting for remaining digits + `h`/`l`.
-        if tail.starts_with(b"\x1b") || tail.starts_with(b"\x9b") {
-            return true;
-        }
-    }
-    bytes.windows(4).any(|w| w == b"2026")
+/// Find the first occurrence of an 8-byte CSI marker (`BSU_CSI` / `ESU_CSI`) inside `haystack`.
+#[inline]
+fn find_marker(haystack: &[u8], marker: &[u8; 8]) -> Option<usize> {
+    haystack.windows(8).position(|w| w == marker)
 }
 
 /// Headless shadow terminal tracking full primary+alternate screen contents, bounded scrollback,
 /// and all terminal modes for lossless ANSI snapshot serialization on client reconnect.
 pub struct ShadowTerminal {
     term: Term<EventCollector>,
-    processor: Processor<StdSyncHandler>,
+    processor: Processor<ManualSyncTimeout>,
     sidecar: SidecarState,
     collector: EventCollector,
     pending_parser: PendingParserBuffer,
+    sync_deadline: Option<Instant>,
     sync_buffer: Vec<u8>,
     scrollback: ScrollbackLimit,
     max_history_lines: usize,
@@ -174,6 +212,7 @@ impl ShadowTerminal {
             sidecar: SidecarState::default(),
             collector,
             pending_parser: PendingParserBuffer::default(),
+            sync_deadline: None,
             sync_buffer: Vec::new(),
             scrollback,
             max_history_lines,
@@ -182,29 +221,145 @@ impl ShadowTerminal {
         }
     }
 
-    /// Flush the currently active `?2026` Synchronized Output buffer into `Term` and update
-    /// `pending_parser` with the flushed bytes.
+    /// Flush the currently active `?2026` Synchronized Output buffer through the bounded committed
+    /// byte feeder so overlong OSC/DCS/APC/PM/SOS strings inside sync frames are also guarded.
     fn force_stop_sync(&mut self) {
-        {
-            let mut handler =
-                ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
-            self.processor.stop_sync(&mut handler);
-        }
+        self.sync_deadline = None;
+        self.sidecar.sync_output = false;
         let flushed = std::mem::take(&mut self.sync_buffer);
-        self.pending_parser.feed_slice(&flushed);
-        self.sidecar.sync_output = self.processor.sync_timeout().sync_timeout().is_some();
+        if !flushed.is_empty() {
+            self.feed_committed_bytes(&flushed, false);
+        }
+        self.sidecar.sync_output = self.sync_deadline.is_some();
     }
 
     /// Flush any expired `?2026` Synchronized Output buffer so stale unclosed BSU frames never
     /// wedge snapshot serialization or subsequent output processing.
     fn flush_expired_sync(&mut self) {
-        if let Some(deadline) = self.processor.sync_timeout().sync_timeout() {
+        if let Some(deadline) = self.sync_deadline {
             if Instant::now() >= deadline {
                 self.force_stop_sync();
                 return;
             }
         }
-        self.sidecar.sync_output = self.processor.sync_timeout().sync_timeout().is_some();
+        self.sidecar.sync_output = self.sync_deadline.is_some();
+    }
+
+    /// Feed committed bytes through our 64 KiB overlong-string guard and `vte::ansi::Processor`.
+    ///
+    /// When `allow_bsu` is `true` and `\x1b[?2026h` completes, stops immediately, enters sync
+    /// buffering mode, and returns the index of the first unconsumed byte in `bytes`.
+    fn feed_committed_bytes(&mut self, bytes: &[u8], allow_bsu: bool) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            // 1. Fast-skip body of an already-aborted overlong OSC/DCS/APC/PM/SOS string.
+            if self.pending_parser.is_discarding() {
+                let skip = self.pending_parser.fast_discard_len(&bytes[i..]);
+                if skip > 0 {
+                    i += skip;
+                    if i >= bytes.len() {
+                        break;
+                    }
+                }
+            } else if self.pending_parser.is_ground() {
+                // 2. Fast path for pure 7-bit non-ESC ASCII runs in Ground: cannot enter ESC/CSI/
+                //    OSC/DCS/UTF-8 or trigger `?2026h`, so pass straight to vte in bulk.
+                let plain_len = bytes[i..]
+                    .iter()
+                    .position(|&b| b == 0x1b || b >= 0x80)
+                    .unwrap_or(bytes.len() - i);
+                if plain_len > 0 {
+                    let mut handler =
+                        ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+                    self.processor
+                        .advance(&mut handler, &bytes[i..i + plain_len]);
+                    i += plain_len;
+                    if i >= bytes.len() {
+                        break;
+                    }
+                }
+            }
+
+            // 3. Single-byte guarded step for ESC/CSI/OSC/DCS/UTF-8 and discard terminators.
+            let b = bytes[i];
+            i += 1;
+
+            match self.pending_parser.step_byte(b) {
+                GuardStep::Forward => {
+                    {
+                        let mut handler =
+                            ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+                        self.processor
+                            .advance(&mut handler, std::slice::from_ref(&b));
+                    }
+                    if self.processor.sync_timeout().take_bsu_triggered() && allow_bsu {
+                        self.sync_deadline = Some(Instant::now() + SYNC_UPDATE_TIMEOUT);
+                        self.sidecar.sync_output = true;
+                        self.sync_buffer.clear();
+                        return i;
+                    }
+                }
+                GuardStep::AbortAndDiscard => {
+                    // Feed CAN (0x18) with AbortHandler to immediately reset vte's `osc_raw` and
+                    // parser state back to Ground without mutating Term/SidecarState.
+                    self.processor.advance(&mut AbortHandler, &[0x18]);
+                }
+                GuardStep::Discard => {}
+                GuardStep::ResumeWithEscAndByte => {
+                    let mut handler =
+                        ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+                    self.processor.advance(&mut handler, &[0x1b, b]);
+                    let _ = self.processor.sync_timeout().take_bsu_triggered();
+                }
+            }
+        }
+
+        if !allow_bsu {
+            let _ = self.processor.sync_timeout().take_bsu_triggered();
+            self.sidecar.sync_output = self.sync_deadline.is_some();
+        }
+        i
+    }
+
+    /// Process an incoming slice that may transition into and out of `?2026h` sync frames.
+    fn process_stream(&mut self, mut remaining: &[u8]) {
+        while !remaining.is_empty() {
+            if self.sync_deadline.is_some() {
+                let avail = MAX_SYNC_BUFFER_BYTES.saturating_sub(self.sync_buffer.len());
+                let take = remaining.len().min(avail.max(1));
+                let old_len = self.sync_buffer.len();
+                self.sync_buffer.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+
+                let search_start = old_len.saturating_sub(ESU_CSI.len() - 1);
+                if let Some(rel_esu) = find_marker(&self.sync_buffer[search_start..], ESU_CSI) {
+                    let esu_idx = search_start + rel_esu;
+                    let committed = self.sync_buffer[..esu_idx].to_vec();
+                    let tail_after_esu = self.sync_buffer[esu_idx + ESU_CSI.len()..].to_vec();
+                    self.sync_buffer.clear();
+                    self.sync_deadline = None;
+                    self.sidecar.sync_output = false;
+
+                    // Flush bytes inside the closed sync frame (ignoring nested BSU markers).
+                    self.feed_committed_bytes(&committed, false);
+
+                    // Process any bytes that appeared after `\x1b[?2026l` in the same chunk.
+                    if !tail_after_esu.is_empty() {
+                        self.process_stream(&tail_after_esu);
+                    }
+                } else {
+                    if find_marker(&self.sync_buffer[search_start..], BSU_CSI).is_some() {
+                        self.sync_deadline = Some(Instant::now() + SYNC_UPDATE_TIMEOUT);
+                    }
+                    if self.sync_buffer.len() >= MAX_SYNC_BUFFER_BYTES {
+                        self.force_stop_sync();
+                    }
+                }
+            } else {
+                let consumed = self.feed_committed_bytes(remaining, true);
+                remaining = &remaining[consumed..];
+            }
+        }
     }
 
     /// Feed raw PTY output bytes into the shadow terminal.
@@ -214,57 +369,7 @@ impl ShadowTerminal {
     /// these back to the PTY **only** when no live client is attached.
     pub fn process_output(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.flush_expired_sync();
-
-        let in_sync = self.processor.sync_timeout().sync_timeout().is_some();
-        if !in_sync && !might_touch_sync_update(bytes, &self.pending_parser) {
-            // Fast path: bulk advance without per-byte sync state inspection.
-            {
-                let mut handler =
-                    ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
-                self.processor.advance(&mut handler, bytes);
-            }
-            self.pending_parser.feed_slice(bytes);
-        } else {
-            // Sync-aware byte-accurate path: keeps `sync_buffer` and `pending_parser` 100%
-            // synchronized with `vte::ansi::Processor`'s exact BSU/ESU transitions.
-            for &b in bytes {
-                let was_sync = self.processor.sync_timeout().sync_timeout().is_some();
-                {
-                    let mut handler =
-                        ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
-                    self.processor.advance(&mut handler, std::slice::from_ref(&b));
-                }
-                let now_sync = self.processor.sync_timeout().sync_timeout().is_some();
-
-                match (was_sync, now_sync) {
-                    (false, false) => {
-                        self.pending_parser.push_byte(b);
-                    }
-                    (false, true) => {
-                        // Byte `b` completed `\x1b[?2026h` -> CSI finished, parser is in Ground.
-                        self.pending_parser.push_byte(b);
-                        self.sync_buffer.clear();
-                    }
-                    (true, true) => {
-                        // Byte buffered inside active `?2026h` frame.
-                        self.sync_buffer.push(b);
-                        if self.sync_buffer.len() >= MAX_SYNC_BUFFER_BYTES {
-                            // Bound unclosed sync frame memory to 1 MiB by flushing cleanly.
-                            self.force_stop_sync();
-                        }
-                    }
-                    (true, false) => {
-                        // Sync frame just terminated (`\x1b[?2026l` or vte buffer cap):
-                        // replay flushed sync bytes + `b` through pending_parser.
-                        let mut flushed = std::mem::take(&mut self.sync_buffer);
-                        flushed.push(b);
-                        self.pending_parser.feed_slice(&flushed);
-                    }
-                }
-            }
-        }
-
-        // Re-check in case processing crossed an already-expired sync deadline.
+        self.process_stream(bytes);
         self.flush_expired_sync();
 
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -334,8 +439,9 @@ impl ShadowTerminal {
     }
 
     /// Serialize complete terminal state (Primary scrollback + Primary screen + optional Alternate
-    /// screen + saved DECSC slot + all tracked terminal modes, charsets, cursor, pending wrap,
-    /// active brush, and live continuation tail) into a lossless ANSI stream.
+    /// screen + `?47`-preserved inactive Alternate screen + saved DECSC slot + title stack + all
+    /// tracked terminal modes, charsets, cursor, pending wrap, active brush, and live continuation
+    /// tail) into a lossless ANSI stream.
     ///
     /// Flushes any expired `?2026` synchronized update before snapshotting and leaves internal
     /// terminal state completely unchanged.

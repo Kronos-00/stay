@@ -784,6 +784,22 @@ pub(crate) fn serialize_snapshot(
         // Re-enable `?7h` in case `emit_alt_grid` disabled it for the bottom-right corner cell.
         out.extend_from_slice(b"\x1b[?7h");
     } else {
+        // #78: If `?47l` preserved an inactive Alternate Screen, populate it via `?47h ... ?47l`
+        // BEFORE drawing Primary, then immediately clear Primary viewport with `\x1b[H\x1b[J`
+        // (zero side effects even if an outer terminal ignores `?47`).
+        if let Some(ref preserved_alt) = sidecar.preserved_alt_grid {
+            out.extend_from_slice(b"\x1b[?47h");
+            emit_alt_grid(preserved_alt, &mut out);
+            out.extend_from_slice(b"\x1b[?7h");
+            emit_saved_cursor_slot(preserved_alt, &mut out);
+            emit_cursor_and_pending_wrap(preserved_alt, &preserved_alt.cursor, false, 0, &mut out);
+            emit_charset_designations(&preserved_alt.cursor.charsets, &mut out);
+            emit_template_brush(&preserved_alt.cursor.template, &mut out);
+            out.extend_from_slice(b"\x1b[?47l");
+            out.extend_from_slice(RESET_PEN_AND_CHARSETS);
+            out.extend_from_slice(b"\x1b[?7h\x1b[H\x1b[J");
+        }
+
         sidecar.saved_primary_history_lines = term.grid().history_size();
         emit_primary_grid(term.grid(), &mut out);
     }
@@ -904,10 +920,31 @@ pub(crate) fn serialize_snapshot(
         ModifyOtherKeys::EnableAll => out.extend_from_slice(b"\x1b[>4;2m"),
     }
 
+    // #77: Restore window title stack (bottom -> top via CSI 22 t) followed by active title.
+    let mut emitted_any_title = false;
+    for entry in &sidecar.title_stack {
+        match entry {
+            Some(t) => {
+                out.extend_from_slice(b"\x1b]2;");
+                out.extend_from_slice(t.as_bytes());
+                out.extend_from_slice(b"\x07\x1b[22t");
+                emitted_any_title = true;
+            }
+            None => {
+                if emitted_any_title {
+                    out.extend_from_slice(b"\x1b]2;\x07\x1b[22t");
+                } else {
+                    out.extend_from_slice(b"\x1b[22t");
+                }
+            }
+        }
+    }
     if let Some(ref title) = sidecar.title {
         out.extend_from_slice(b"\x1b]2;");
         out.extend_from_slice(title.as_bytes());
         out.push(0x07);
+    } else if emitted_any_title {
+        out.extend_from_slice(b"\x1b]2;\x07");
     }
 
     // 4.9 Restore active screen's G0..G3 graphic charsets and active charset slot (SI / SO).

@@ -32,30 +32,24 @@ const FULL_MODE_RESET_TAIL: &str = "\
 ///
 /// - Always emits `\x1b[?2026l` first to flush any unclosed synchronized update frame on the
 ///   outer terminal.
-/// - When `state` is `Some(s)` and `s.sync_output` is `true`, escalates to conservative
-///   dual-screen cleanup after `\x1b[?2026l` because the flushed sync frame may have contained
-///   arbitrary uncommitted alt-screen, mouse, Kitty, or scroll-region transitions.
+/// - When `state` is `Some(s)` and `s.sync_output` is `true`, or when `state` is `None`,
+///   escalates to conservative dual-screen cleanup using `\x1b[?1049l\x1b[?1047l` (ensuring
+///   native `alacritty_terminal::Term` — which recognizes `?1049l` and ignores `?1047l` — as
+///   well as xterm/WT/xterm.js/Kitty all exit Alternate Screen cleanly while `?1049l` is a safe
+///   no-op when already on Primary) and resetting both screens' Kitty stacks and all modes.
 /// - When `state` is `Some(s)` and `s.sync_output` is `false`, performs targeted cleanup:
 ///   pops Alt Kitty stack -> exits Alt Screen (`\x1b[?1049l`) -> pops Primary Kitty stack ->
 ///   resets active scroll region/mouse/input modes + IRM/LNM/G0 charset/SGR/cursor.
-/// - When `state` is `None` (unknown/crash fallback), uses `\x1b[?1047l` instead of `?1049l`
-///   to exit alternate screen without risking a stale `DECRC` cursor jump, and unconditionally
-///   resets both screens' Kitty stacks and all terminal modes.
 pub(crate) fn render_detach_cleanup(state: Option<DetachCleanupState>) -> Vec<u8> {
-    let mut out = String::with_capacity(224);
+    let mut out = String::with_capacity(240);
 
     match state {
         Some(s) if s.sync_output => {
             // Flush any buffered synchronized update frame FIRST, then conservatively clean up
-            // both Alt and Primary screens because the flushed frame may have entered Alt,
-            // enabled mouse/Kitty/DECSTBM, etc.
-            out.push_str("\x1b[?2026l\x1b]8;;\x1b\\\x1b[<99u");
-            if s.alt_screen {
-                out.push_str("\x1b[?1049l");
-            } else {
-                out.push_str("\x1b[?1047l");
-            }
-            out.push_str("\x1b[<99u\x1b[r");
+            // both Alt and Primary screens. Emit `?1049l` followed by `?1047l` so both native
+            // `alacritty_terminal` (which only honors `?1049l`) and `?1047`-only terminals exit
+            // Alt Screen cleanly.
+            out.push_str("\x1b[?2026l\x1b]8;;\x1b\\\x1b[<99u\x1b[?1049l\x1b[?1047l\x1b[<99u\x1b[r");
             out.push_str(FULL_MODE_RESET_TAIL);
         }
         Some(s) => {
@@ -116,10 +110,10 @@ pub(crate) fn render_detach_cleanup(state: Option<DetachCleanupState>) -> Vec<u8
         None => {
             // Conservative crash/unknown recovery:
             // - Close sync output & OSC 8
-            // - Pop Kitty stack both before and after ?1047l (harmless no-op if empty)
-            // - Use ?1047l (NOT ?1049l) to avoid clobbering cursor with stale DECRC
+            // - Pop Kitty stack both before and after exiting Alt Screen
+            // - Emit `?1049l` + `?1047l` so native Alacritty/xterm/WT/xterm.js/Kitty all exit Alt
             // - Reset scroll region and all terminal modes
-            out.push_str("\x1b[?2026l\x1b]8;;\x1b\\\x1b[<99u\x1b[?1047l\x1b[<99u\x1b[r");
+            out.push_str("\x1b[?2026l\x1b]8;;\x1b\\\x1b[<99u\x1b[?1049l\x1b[?1047l\x1b[<99u\x1b[r");
             out.push_str(FULL_MODE_RESET_TAIL);
         }
     }
