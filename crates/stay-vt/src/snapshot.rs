@@ -1,0 +1,773 @@
+use std::fmt::Write as _;
+
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
+use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape, CursorStyle, Handler, KeyboardModes, KeyboardModesApplyBehavior,
+    ModifyOtherKeys, NamedColor,
+};
+
+use crate::handler::{is_default_bg, EventCollector, ExtMouseEncoding, KittyKeyboardState, SidecarState};
+
+/// Synchronized reset header emitted at the start of every snapshot (never emits `\x1b[3J`).
+///
+/// Uses `\x1b[H\x1b[J` (CUP home + ED 0) rather than `\x1b[2J\x1b[H` because Alacritty's
+/// `ED 2` (`clear_viewport`) pushes a phantom blank line into scrollback even on an empty grid,
+/// whereas `CUP(1,1) + ED(0)` clears the full visible viewport in place across all terminals.
+const SNAPSHOT_HEADER: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7h\x1b[H\x1b[J";
+
+/// Subset of `Flags` that map to SGR style parameters.
+const STYLE_FLAGS_MASK: Flags = Flags::BOLD
+    .union(Flags::DIM)
+    .union(Flags::ITALIC)
+    .union(Flags::ALL_UNDERLINES)
+    .union(Flags::INVERSE)
+    .union(Flags::HIDDEN)
+    .union(Flags::STRIKEOUT);
+
+/// Comparable SGR style state for incremental diffing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellStyle {
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+    underline_color: Option<Color>,
+}
+
+impl Default for CellStyle {
+    fn default() -> Self {
+        Self {
+            fg: Color::Named(NamedColor::Foreground),
+            bg: Color::Named(NamedColor::Background),
+            flags: Flags::empty(),
+            underline_color: None,
+        }
+    }
+}
+
+impl CellStyle {
+    #[inline]
+    fn from_cell(cell: &Cell) -> Self {
+        Self {
+            fg: cell.fg,
+            bg: cell.bg,
+            flags: cell.flags & STYLE_FLAGS_MASK,
+            underline_color: cell.underline_color(),
+        }
+    }
+
+    #[inline]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Active pen state (SGR + OSC 8 hyperlink) during ANSI snapshot emission.
+#[derive(Default)]
+struct PenState {
+    style: CellStyle,
+    hyperlink: Option<Hyperlink>,
+}
+
+impl PenState {
+    fn sync(&mut self, cell: &Cell, out: &mut Vec<u8>) {
+        let target_style = CellStyle::from_cell(cell);
+        if target_style != self.style {
+            emit_sgr_diff(&self.style, &target_style, out);
+            self.style = target_style;
+        }
+
+        let target_link = cell.hyperlink();
+        if target_link != self.hyperlink {
+            match &target_link {
+                Some(link) => emit_osc8_open(link, out),
+                None => out.extend_from_slice(b"\x1b]8;;\x1b\\"),
+            }
+            self.hyperlink = target_link;
+        }
+    }
+
+    fn reset_style(&mut self, out: &mut Vec<u8>) {
+        if !self.style.is_default() {
+            out.extend_from_slice(b"\x1b[0m");
+            self.style = CellStyle::default();
+        }
+    }
+
+    fn close_hyperlink(&mut self, out: &mut Vec<u8>) {
+        if self.hyperlink.is_some() {
+            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+            self.hyperlink = None;
+        }
+    }
+}
+
+/// Returns `true` if a cell is a trailing blank that can safely be trimmed on non-wrapped rows.
+///
+/// Spaces with non-default background, inverse, underline, strikeout, or hyperlink are preserved
+/// so BCE visuals and clickable regions remain lossless.
+#[inline]
+fn is_trimmable_blank(cell: &Cell) -> bool {
+    cell.c == ' '
+        && cell.zerowidth().map_or(true, <[char]>::is_empty)
+        && is_default_bg(cell.bg)
+        && !cell.flags.intersects(
+            Flags::INVERSE
+                | Flags::ALL_UNDERLINES
+                | Flags::STRIKEOUT
+                | Flags::WIDE_CHAR
+                | Flags::WIDE_CHAR_SPACER
+                | Flags::LEADING_WIDE_CHAR_SPACER,
+        )
+        && cell.hyperlink().is_none()
+}
+
+/// Compute the number of leading columns to emit on a non-wrapped row.
+fn trimmed_row_len(row: &alacritty_terminal::grid::Row<Cell>, cols: usize) -> usize {
+    for col in (0..cols).rev() {
+        if !is_trimmable_blank(&row[Column(col)]) {
+            return col + 1;
+        }
+    }
+    0
+}
+
+#[inline]
+fn push_char_utf8(c: char, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+}
+
+fn emit_osc8_open(link: &Hyperlink, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\x1b]8;id=");
+    out.extend_from_slice(link.id().as_bytes());
+    out.push(b';');
+    out.extend_from_slice(link.uri().as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+}
+
+fn push_sep(out: &mut Vec<u8>, first: &mut bool) {
+    if *first {
+        *first = false;
+    } else {
+        out.push(b';');
+    }
+}
+
+fn push_u8_decimal(val: u8, out: &mut Vec<u8>) {
+    if val >= 100 {
+        out.push(b'0' + (val / 100));
+        out.push(b'0' + ((val / 10) % 10));
+        out.push(b'0' + (val % 10));
+    } else if val >= 10 {
+        out.push(b'0' + (val / 10));
+        out.push(b'0' + (val % 10));
+    } else {
+        out.push(b'0' + val);
+    }
+}
+
+fn emit_fg_color(color: Color, out: &mut Vec<u8>) {
+    match color {
+        Color::Named(named) => match named {
+            NamedColor::Black | NamedColor::DimBlack => out.extend_from_slice(b"30"),
+            NamedColor::Red | NamedColor::DimRed => out.extend_from_slice(b"31"),
+            NamedColor::Green | NamedColor::DimGreen => out.extend_from_slice(b"32"),
+            NamedColor::Yellow | NamedColor::DimYellow => out.extend_from_slice(b"33"),
+            NamedColor::Blue | NamedColor::DimBlue => out.extend_from_slice(b"34"),
+            NamedColor::Magenta | NamedColor::DimMagenta => out.extend_from_slice(b"35"),
+            NamedColor::Cyan | NamedColor::DimCyan => out.extend_from_slice(b"36"),
+            NamedColor::White | NamedColor::DimWhite => out.extend_from_slice(b"37"),
+            NamedColor::BrightBlack => out.extend_from_slice(b"90"),
+            NamedColor::BrightRed => out.extend_from_slice(b"91"),
+            NamedColor::BrightGreen => out.extend_from_slice(b"92"),
+            NamedColor::BrightYellow => out.extend_from_slice(b"93"),
+            NamedColor::BrightBlue => out.extend_from_slice(b"94"),
+            NamedColor::BrightMagenta => out.extend_from_slice(b"95"),
+            NamedColor::BrightCyan => out.extend_from_slice(b"96"),
+            NamedColor::BrightWhite => out.extend_from_slice(b"97"),
+            NamedColor::Foreground
+            | NamedColor::Background
+            | NamedColor::Cursor
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground => out.extend_from_slice(b"39"),
+        },
+        Color::Indexed(idx) => {
+            out.extend_from_slice(b"38;5;");
+            push_u8_decimal(idx, out);
+        }
+        Color::Spec(rgb) => {
+            out.extend_from_slice(b"38;2;");
+            push_u8_decimal(rgb.r, out);
+            out.push(b';');
+            push_u8_decimal(rgb.g, out);
+            out.push(b';');
+            push_u8_decimal(rgb.b, out);
+        }
+    }
+}
+
+fn emit_bg_color(color: Color, out: &mut Vec<u8>) {
+    match color {
+        Color::Named(named) => match named {
+            NamedColor::Black | NamedColor::DimBlack => out.extend_from_slice(b"40"),
+            NamedColor::Red | NamedColor::DimRed => out.extend_from_slice(b"41"),
+            NamedColor::Green | NamedColor::DimGreen => out.extend_from_slice(b"42"),
+            NamedColor::Yellow | NamedColor::DimYellow => out.extend_from_slice(b"43"),
+            NamedColor::Blue | NamedColor::DimBlue => out.extend_from_slice(b"44"),
+            NamedColor::Magenta | NamedColor::DimMagenta => out.extend_from_slice(b"45"),
+            NamedColor::Cyan | NamedColor::DimCyan => out.extend_from_slice(b"46"),
+            NamedColor::White | NamedColor::DimWhite => out.extend_from_slice(b"47"),
+            NamedColor::BrightBlack => out.extend_from_slice(b"100"),
+            NamedColor::BrightRed => out.extend_from_slice(b"101"),
+            NamedColor::BrightGreen => out.extend_from_slice(b"102"),
+            NamedColor::BrightYellow => out.extend_from_slice(b"103"),
+            NamedColor::BrightBlue => out.extend_from_slice(b"104"),
+            NamedColor::BrightMagenta => out.extend_from_slice(b"105"),
+            NamedColor::BrightCyan => out.extend_from_slice(b"106"),
+            NamedColor::BrightWhite => out.extend_from_slice(b"107"),
+            NamedColor::Foreground
+            | NamedColor::Background
+            | NamedColor::Cursor
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground => out.extend_from_slice(b"49"),
+        },
+        Color::Indexed(idx) => {
+            out.extend_from_slice(b"48;5;");
+            push_u8_decimal(idx, out);
+        }
+        Color::Spec(rgb) => {
+            out.extend_from_slice(b"48;2;");
+            push_u8_decimal(rgb.r, out);
+            out.push(b';');
+            push_u8_decimal(rgb.g, out);
+            out.push(b';');
+            push_u8_decimal(rgb.b, out);
+        }
+    }
+}
+
+fn emit_underline_color(color: Option<Color>, out: &mut Vec<u8>) {
+    match color {
+        None => out.extend_from_slice(b"59"),
+        Some(Color::Spec(rgb)) => {
+            // Colon subparameter form (ITU T.416) is universally parsed by vte, xterm, Kitty,
+            // Windows Terminal, and xterm.js without confusing `2` with SGR Dim.
+            out.extend_from_slice(b"58:2::");
+            push_u8_decimal(rgb.r, out);
+            out.push(b':');
+            push_u8_decimal(rgb.g, out);
+            out.push(b':');
+            push_u8_decimal(rgb.b, out);
+        }
+        Some(Color::Indexed(idx)) => {
+            out.extend_from_slice(b"58:5:");
+            push_u8_decimal(idx, out);
+        }
+        Some(Color::Named(named)) => {
+            let idx = named as usize;
+            if idx < 16 {
+                out.extend_from_slice(b"58:5:");
+                push_u8_decimal(idx as u8, out);
+            } else {
+                out.extend_from_slice(b"59");
+            }
+        }
+    }
+}
+
+/// Emit minimal incremental SGR parameters to transition `current -> target`.
+fn emit_sgr_diff(current: &CellStyle, target: &CellStyle, out: &mut Vec<u8>) {
+    if target.is_default() {
+        out.extend_from_slice(b"\x1b[0m");
+        return;
+    }
+
+    out.extend_from_slice(b"\x1b[");
+    let mut first = true;
+
+    // Bold & Dim share SGR 22 as universal reset (avoid SGR 21 which means DoubleUnderline in xterm).
+    let cur_bd = current.flags & (Flags::BOLD | Flags::DIM);
+    let tgt_bd = target.flags & (Flags::BOLD | Flags::DIM);
+    if cur_bd != tgt_bd {
+        let removed_bd = cur_bd & !tgt_bd;
+        if !removed_bd.is_empty() {
+            push_sep(out, &mut first);
+            out.extend_from_slice(b"22");
+            if tgt_bd.contains(Flags::BOLD) {
+                push_sep(out, &mut first);
+                out.push(b'1');
+            }
+            if tgt_bd.contains(Flags::DIM) {
+                push_sep(out, &mut first);
+                out.push(b'2');
+            }
+        } else {
+            if tgt_bd.contains(Flags::BOLD) && !cur_bd.contains(Flags::BOLD) {
+                push_sep(out, &mut first);
+                out.push(b'1');
+            }
+            if tgt_bd.contains(Flags::DIM) && !cur_bd.contains(Flags::DIM) {
+                push_sep(out, &mut first);
+                out.push(b'2');
+            }
+        }
+    }
+
+    if current.flags.contains(Flags::ITALIC) != target.flags.contains(Flags::ITALIC) {
+        push_sep(out, &mut first);
+        if target.flags.contains(Flags::ITALIC) {
+            out.push(b'3');
+        } else {
+            out.extend_from_slice(b"23");
+        }
+    }
+
+    let cur_ul = current.flags & Flags::ALL_UNDERLINES;
+    let tgt_ul = target.flags & Flags::ALL_UNDERLINES;
+    if cur_ul != tgt_ul {
+        push_sep(out, &mut first);
+        if tgt_ul.contains(Flags::UNDERLINE) {
+            out.push(b'4');
+        } else if tgt_ul.contains(Flags::DOUBLE_UNDERLINE) {
+            out.extend_from_slice(b"4:2");
+        } else if tgt_ul.contains(Flags::UNDERCURL) {
+            out.extend_from_slice(b"4:3");
+        } else if tgt_ul.contains(Flags::DOTTED_UNDERLINE) {
+            out.extend_from_slice(b"4:4");
+        } else if tgt_ul.contains(Flags::DASHED_UNDERLINE) {
+            out.extend_from_slice(b"4:5");
+        } else {
+            out.extend_from_slice(b"24");
+        }
+    }
+
+    if current.flags.contains(Flags::INVERSE) != target.flags.contains(Flags::INVERSE) {
+        push_sep(out, &mut first);
+        if target.flags.contains(Flags::INVERSE) {
+            out.push(b'7');
+        } else {
+            out.extend_from_slice(b"27");
+        }
+    }
+
+    if current.flags.contains(Flags::HIDDEN) != target.flags.contains(Flags::HIDDEN) {
+        push_sep(out, &mut first);
+        if target.flags.contains(Flags::HIDDEN) {
+            out.push(b'8');
+        } else {
+            out.extend_from_slice(b"28");
+        }
+    }
+
+    if current.flags.contains(Flags::STRIKEOUT) != target.flags.contains(Flags::STRIKEOUT) {
+        push_sep(out, &mut first);
+        if target.flags.contains(Flags::STRIKEOUT) {
+            out.push(b'9');
+        } else {
+            out.extend_from_slice(b"29");
+        }
+    }
+
+    if current.fg != target.fg {
+        push_sep(out, &mut first);
+        emit_fg_color(target.fg, out);
+    }
+
+    if current.bg != target.bg {
+        push_sep(out, &mut first);
+        emit_bg_color(target.bg, out);
+    }
+
+    if current.underline_color != target.underline_color {
+        push_sep(out, &mut first);
+        emit_underline_color(target.underline_color, out);
+    }
+
+    out.push(b'm');
+}
+
+fn emit_cell_content(cell: &Cell, pen: &mut PenState, out: &mut Vec<u8>) {
+    pen.sync(cell, out);
+    let ch = if cell.c.is_control() { ' ' } else { cell.c };
+    push_char_utf8(ch, out);
+    if let Some(zw) = cell.zerowidth() {
+        for &c in zw {
+            push_char_utf8(c, out);
+        }
+    }
+}
+
+/// Emit Primary scrollback + Primary screen rows so that:
+/// - When `H > 0`: exactly `H` history rows are pushed into the outer terminal's native
+///   scrollback buffer and rows `0..R` align 1:1 with outer viewport rows `1..=R`.
+/// - When `H == 0`: only `0..=max(cursor_row, last_non_empty_row)` are emitted.
+fn emit_primary_grid(grid: &Grid<Cell>, out: &mut Vec<u8>) {
+    let history = grid.history_size();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+
+    let (first_line, last_line) = if history > 0 {
+        (-(history as i32), (rows as i32) - 1)
+    } else {
+        let mut last = grid.cursor.point.line.0.clamp(0, (rows as i32) - 1);
+        for r in (0..rows as i32).rev() {
+            let row = &grid[Line(r)];
+            if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+                || trimmed_row_len(row, cols) > 0
+            {
+                last = last.max(r);
+                break;
+            }
+        }
+        (0, last)
+    };
+
+    let mut pen = PenState::default();
+    let mut pending_wrap = false;
+
+    for line_idx in first_line..=last_line {
+        let is_last_emitted = line_idx == last_line;
+        let row = &grid[Line(line_idx)];
+        let last_cell = &row[Column(cols - 1)];
+        let has_wrap = last_cell.flags.contains(Flags::WRAPLINE);
+
+        // If this row ended with a LEADING_WIDE_CHAR_SPACER and the next row starts with a wide
+        // char, skip emitting the spacer column so the outer terminal's DECAWM automatically
+        // wraps the wide char and recreates the spacer + WRAPLINE identically.
+        let skip_leading_spacer = !is_last_emitted
+            && has_wrap
+            && last_cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            && grid[Line(line_idx + 1)][Column(0)]
+                .flags
+                .contains(Flags::WIDE_CHAR);
+
+        let end_col = if skip_leading_spacer {
+            cols - 1
+        } else if has_wrap {
+            cols
+        } else {
+            let trimmed = trimmed_row_len(row, cols);
+            if pending_wrap {
+                // Force at least one cell so the preceding row's pending deferred wrap triggers
+                // and records WRAPLINE without losing a row.
+                trimmed.max(1)
+            } else {
+                trimmed
+            }
+        };
+
+        for col in 0..end_col {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if col > 0 && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR) {
+                    continue;
+                }
+                // Defensive fallback if an orphaned spacer ever exists at col 0.
+                pen.sync(cell, out);
+                out.push(b' ');
+                continue;
+            }
+
+            emit_cell_content(cell, &mut pen, out);
+        }
+
+        if is_last_emitted {
+            pending_wrap = false;
+        } else if has_wrap {
+            pending_wrap = true;
+        } else {
+            pending_wrap = false;
+            pen.close_hyperlink(out);
+            // Reset SGR before CRLF to prevent BCE (Background Color Erase) from tinting the next row.
+            pen.reset_style(out);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    pen.close_hyperlink(out);
+    pen.reset_style(out);
+}
+
+/// Emit Alternate Screen rows `0..R` using explicit `CUP` positioning (never `\r\n`),
+/// guarding the bottom-right cell `(R-1, C-1)` with temporary `\x1b[?7l` to prevent scrolling.
+fn emit_alt_grid(grid: &Grid<Cell>, out: &mut Vec<u8>) {
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    let mut pen = PenState::default();
+    let mut cup_buf = String::with_capacity(16);
+
+    for r in 0..rows {
+        let row = &grid[Line(r as i32)];
+        let end_col = if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+            cols
+        } else {
+            trimmed_row_len(row, cols)
+        };
+
+        if end_col == 0 {
+            continue;
+        }
+
+        cup_buf.clear();
+        let _ = write!(cup_buf, "\x1b[{};1H", r + 1);
+        out.extend_from_slice(cup_buf.as_bytes());
+
+        let is_bottom_row = r + 1 == rows;
+
+        for col in 0..end_col {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if col > 0 && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR) {
+                    continue;
+                }
+                if is_bottom_row && col + 1 == cols {
+                    out.extend_from_slice(b"\x1b[?7l");
+                }
+                pen.sync(cell, out);
+                out.push(b' ');
+                continue;
+            }
+
+            // Guard bottom-right corner write against triggering an unwanted scroll.
+            let reaches_bottom_right = is_bottom_row
+                && ((cell.flags.contains(Flags::WIDE_CHAR) && col + 2 >= cols)
+                    || (!cell.flags.contains(Flags::WIDE_CHAR) && col + 1 == cols));
+            if reaches_bottom_right {
+                out.extend_from_slice(b"\x1b[?7l");
+            }
+
+            emit_cell_content(cell, &mut pen, out);
+        }
+
+        pen.close_hyperlink(out);
+    }
+
+    pen.close_hyperlink(out);
+    pen.reset_style(out);
+}
+
+fn emit_kitty_keyboard_state(kitty: &KittyKeyboardState, out: &mut Vec<u8>) {
+    let mut buf = String::with_capacity(16);
+    for &entry in &kitty.stack {
+        buf.clear();
+        let _ = write!(buf, "\x1b[>{}u", entry.bits());
+        out.extend_from_slice(buf.as_bytes());
+    }
+    let stack_top = kitty.stack.last().copied().unwrap_or(KeyboardModes::NO_MODE);
+    if kitty.current != stack_top {
+        buf.clear();
+        let _ = write!(buf, "\x1b[={};1u", kitty.current.bits());
+        out.extend_from_slice(buf.as_bytes());
+    }
+}
+
+fn cursor_style_to_decscusr(style: CursorStyle) -> u8 {
+    match (style.shape, style.blinking) {
+        (CursorShape::Block, true) => 1,
+        (CursorShape::Block, false) => 2,
+        (CursorShape::Underline, true) => 3,
+        (CursorShape::Underline, false) => 4,
+        (CursorShape::Beam, true) => 5,
+        (CursorShape::Beam, false) => 6,
+        (CursorShape::HollowBlock | CursorShape::Hidden, _) => 0,
+    }
+}
+
+/// Serialize full terminal state (Primary Scrollback + Primary Screen + optional Alt Screen +
+/// all tracked terminal modes, cursor, and active brush) into a lossless ANSI byte stream.
+///
+/// Guarantees that internal `term` and `sidecar` state is 100% unchanged upon return.
+pub(crate) fn serialize_snapshot(
+    term: &mut Term<EventCollector>,
+    sidecar: &mut SidecarState,
+) -> Vec<u8> {
+    let in_alt = term.mode().contains(TermMode::ALT_SCREEN);
+    let sync_output = sidecar.sync_output;
+
+    let estimated_cap = (term.screen_lines() + sidecar.saved_primary_history_lines.max(term.grid().history_size()))
+        .saturating_mul(term.columns().min(160))
+        .clamp(1024, 2 * 1024 * 1024);
+    let mut out = Vec::with_capacity(estimated_cap);
+
+    // 1. Synchronized reset header (explicitly no `\x1b[3J`).
+    out.extend_from_slice(SNAPSHOT_HEADER);
+    // Ensure any stale hyperlink / IRM / LNM state on the outer terminal is neutral during replay.
+    out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[4l\x1b[20l");
+
+    // 2. Primary Scrollback + Primary Screen (and Alt Screen if active).
+    if in_alt {
+        // Lossless double-buffer read:
+        // Clone alt_grid (zero scrollback) -> swap_alt() to read Primary+Scrollback ->
+        // swap_alt() back to Alt -> restore cloned alt_grid + exact Kitty mode bits.
+        let saved_alt_grid = term.grid().clone();
+        term.swap_alt();
+
+        sidecar.saved_primary_history_lines = term.grid().history_size();
+        emit_primary_grid(term.grid(), &mut out);
+
+        // Position Primary cursor so `?1049h` saves the exact Primary cursor location.
+        let prim_cur = term.grid().cursor.point;
+        let prim_r = prim_cur.line.0.max(0) as usize + 1;
+        let prim_c = prim_cur.column.0 + 1;
+        let mut buf = String::with_capacity(24);
+        let _ = write!(buf, "\x1b[{prim_r};{prim_c}H");
+        out.extend_from_slice(buf.as_bytes());
+
+        // Restore Primary screen's Kitty keyboard stack before entering Alt Screen so it survives
+        // a subsequent `?1049l` return to Primary.
+        emit_kitty_keyboard_state(&sidecar.kitty_primary, &mut out);
+
+        // Swap back to Alt and restore the cloned Alt grid verbatim.
+        term.swap_alt();
+        *term.grid_mut() = saved_alt_grid;
+        Handler::set_keyboard_mode(term, sidecar.kitty_alt.current, KeyboardModesApplyBehavior::Replace);
+
+        // Enter Alt Screen on the outer terminal and paint Alt cells via explicit CUP.
+        out.extend_from_slice(b"\x1b[?1049h");
+        emit_alt_grid(term.grid(), &mut out);
+    } else {
+        sidecar.saved_primary_history_lines = term.grid().history_size();
+        emit_primary_grid(term.grid(), &mut out);
+    }
+
+    // 3. Strict control-mode restoration order:
+    //    DECSTBM -> DECOM -> DECAWM -> DECSCUSR -> CUP -> ?25 -> input/mouse/paste/focus/kitty/
+    //    modifyOtherKeys/title -> IRM/LNM -> cursor.template SGR & OSC 8 -> ?2026l (+ ?2026h if open).
+    let mode = *term.mode();
+    let mut buf = String::with_capacity(32);
+
+    // 3.1 DECSTBM scrolling margins (must precede DECOM & CUP because DECSTBM homes cursor).
+    if let Some((top, bottom)) = sidecar.scroll_region {
+        buf.clear();
+        let _ = write!(buf, "\x1b[{top};{bottom}r");
+        out.extend_from_slice(buf.as_bytes());
+    }
+
+    // 3.2 DECOM Origin Mode (must precede CUP so CUP uses scroll-region-relative row).
+    let origin_mode = mode.contains(TermMode::ORIGIN);
+    if origin_mode {
+        out.extend_from_slice(b"\x1b[?6h");
+    }
+
+    // 3.3 DECAWM Auto-Wrap (re-enable if needed after bottom-right `?7l` guard, or disable).
+    if mode.contains(TermMode::LINE_WRAP) {
+        out.extend_from_slice(b"\x1b[?7h");
+    } else {
+        out.extend_from_slice(b"\x1b[?7l");
+    }
+
+    // 3.4 DECSCUSR cursor shape & blinking.
+    let decscusr = if sidecar.cursor_style_explicit {
+        cursor_style_to_decscusr(term.cursor_style())
+    } else {
+        0
+    };
+    buf.clear();
+    let _ = write!(buf, "\x1b[{decscusr} q");
+    out.extend_from_slice(buf.as_bytes());
+
+    // 3.5 Final CUP cursor positioning (relative to scroll_top if DECOM is active).
+    let cur = term.grid().cursor.point;
+    let cur_line_0 = cur.line.0.max(0) as usize;
+    let cup_row = if origin_mode {
+        let scroll_top_0 = sidecar.scroll_region.map_or(0, |(top, _)| top.saturating_sub(1));
+        cur_line_0.saturating_sub(scroll_top_0) + 1
+    } else {
+        cur_line_0 + 1
+    };
+    let cup_col = cur.column.0 + 1;
+    buf.clear();
+    let _ = write!(buf, "\x1b[{cup_row};{cup_col}H");
+    out.extend_from_slice(buf.as_bytes());
+
+    // 3.6 Cursor visibility (?25). Header hid cursor with `?25l`.
+    if mode.contains(TermMode::SHOW_CURSOR) {
+        out.extend_from_slice(b"\x1b[?25h");
+    }
+
+    // 3.7 Public modes (IRM / LNM).
+    if mode.contains(TermMode::INSERT) {
+        out.extend_from_slice(b"\x1b[4h");
+    }
+    if mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+        out.extend_from_slice(b"\x1b[20h");
+    }
+
+    // 3.8 Keyboard, mouse, paste, focus, Kitty keyboard, modifyOtherKeys, window title.
+    if mode.contains(TermMode::APP_CURSOR) {
+        out.extend_from_slice(b"\x1b[?1h");
+    }
+    if mode.contains(TermMode::APP_KEYPAD) {
+        out.extend_from_slice(b"\x1b=");
+    }
+
+    // Mouse tracking protocol (mutually exclusive).
+    if sidecar.mouse_x10 {
+        out.extend_from_slice(b"\x1b[?9h");
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        out.extend_from_slice(b"\x1b[?1000h");
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        out.extend_from_slice(b"\x1b[?1002h");
+    } else if mode.contains(TermMode::MOUSE_MOTION) {
+        out.extend_from_slice(b"\x1b[?1003h");
+    }
+
+    // Mouse coordinate encoding (mutually exclusive).
+    match sidecar.ext_mouse_encoding {
+        Some(ExtMouseEncoding::Urxvt) => out.extend_from_slice(b"\x1b[?1015h"),
+        Some(ExtMouseEncoding::SgrPixels) => out.extend_from_slice(b"\x1b[?1016h"),
+        None => {
+            if mode.contains(TermMode::UTF8_MOUSE) {
+                out.extend_from_slice(b"\x1b[?1005h");
+            } else if mode.contains(TermMode::SGR_MOUSE) {
+                out.extend_from_slice(b"\x1b[?1006h");
+            }
+        }
+    }
+
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
+    if mode.contains(TermMode::FOCUS_IN_OUT) {
+        out.extend_from_slice(b"\x1b[?1004h");
+    }
+
+    // Active screen Kitty Keyboard Protocol stack.
+    emit_kitty_keyboard_state(sidecar.active_kitty(in_alt), &mut out);
+
+    match sidecar.modify_other_keys {
+        ModifyOtherKeys::Reset => {}
+        ModifyOtherKeys::EnableExceptWellDefined => out.extend_from_slice(b"\x1b[>4;1m"),
+        ModifyOtherKeys::EnableAll => out.extend_from_slice(b"\x1b[>4;2m"),
+    }
+
+    if let Some(ref title) = sidecar.title {
+        out.extend_from_slice(b"\x1b]2;");
+        out.extend_from_slice(title.as_bytes());
+        out.push(0x07);
+    }
+
+    // 3.9 Restore active cursor.template brush (SGR + OSC 8) for subsequent live passthrough bytes.
+    let template = &term.grid().cursor.template;
+    let template_style = CellStyle::from_cell(template);
+    if !template_style.is_default() {
+        emit_sgr_diff(&CellStyle::default(), &template_style, &mut out);
+    }
+    if let Some(link) = template.hyperlink() {
+        emit_osc8_open(&link, &mut out);
+    }
+
+    // 3.10 Commit synchronized snapshot frame. If the session itself is currently inside a
+    // non-expired unclosed `?2026h` frame, immediately re-open `?2026h` after committing so
+    // both real terminals and round-trip replay apply the snapshot immediately while preserving
+    // the open synchronized update state for the live stream's closing `?2026l`.
+    out.extend_from_slice(b"\x1b[?2026l");
+    if sync_output {
+        out.extend_from_slice(b"\x1b[?2026h");
+    }
+
+    out
+}

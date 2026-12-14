@@ -577,8 +577,15 @@ mod tests {
             assert_ne!(orig.local_modes, raw.local_modes);
             guard.update_mode_state(DetachCleanupState {
                 alt_screen: true,
+                has_scroll_region: false,
+                kitty_keyboard_depth: 0,
                 mouse_active: true,
-                ..Default::default()
+                bracketed_paste: false,
+                focus_events: false,
+                app_cursor: false,
+                app_keypad: false,
+                modify_other_keys: false,
+                sync_output: false,
             });
         }
         let restored = termios::tcgetattr(&pty.user).unwrap();

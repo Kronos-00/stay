@@ -373,6 +373,7 @@ fn run_daemon_inner(
 
     let shadow = ShadowTerminal::new(init_cols, init_rows, config.scrollback);
     let initial_mode = shadow.cleanup_state();
+    let shadow_stats = shadow.stats();
 
     unsafe {
         poller
@@ -393,8 +394,8 @@ fn run_daemon_inner(
         child_pgid,
         created_at,
         command: resolved_cmd,
-        current_cols: init_cols,
-        current_rows: init_rows,
+        current_cols: shadow_stats.cols,
+        current_rows: shadow_stats.rows,
         current_pixel_w: if config.cols == 0 || config.rows == 0 {
             0
         } else {
@@ -915,11 +916,26 @@ impl DaemonState {
                     return;
                 }
                 self.shadow.resize(cols, rows);
-                self.current_cols = cols;
-                self.current_rows = rows;
+                let st = self.shadow.stats();
+                self.current_cols = st.cols;
+                self.current_rows = st.rows;
                 self.current_pixel_w = pixel_w;
                 self.current_pixel_h = pixel_h;
-                let _ = pty::set_pty_winsize(&self.pty_master, cols, rows, pixel_w, pixel_h);
+                let new_mode = self.shadow.cleanup_state();
+                if new_mode != self.last_sent_mode {
+                    self.last_sent_mode = new_mode;
+                    if let Some(ref mut client) = self.active_client {
+                        let _ = client.write_queue.push_frame(&Frame::ModeState(new_mode));
+                        let _ = client.write_queue.flush_to(&mut client.stream);
+                    }
+                }
+                let _ = pty::set_pty_winsize(
+                    &self.pty_master,
+                    self.current_cols,
+                    self.current_rows,
+                    pixel_w,
+                    pixel_h,
+                );
             }
             Frame::DetachReq { .. } => {
                 self.detach_active_client(DetachReason::Manual);
@@ -1145,8 +1161,9 @@ impl DaemonState {
         if cols > 0 && rows > 0 {
             if (cols, rows) != (self.current_cols, self.current_rows) {
                 self.shadow.resize(cols, rows);
-                self.current_cols = cols;
-                self.current_rows = rows;
+                let st = self.shadow.stats();
+                self.current_cols = st.cols;
+                self.current_rows = st.rows;
                 self.current_pixel_w = pixel_w;
                 self.current_pixel_h = pixel_h;
                 needs_winsz = true;

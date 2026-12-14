@@ -1,0 +1,937 @@
+use std::thread;
+use std::time::Duration;
+
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, ModifyOtherKeys, NamedColor, Rgb};
+
+use crate::handler::ExtMouseEncoding;
+use crate::{DetachCleanupState, ScrollbackLimit, ShadowTerminal, TermSize};
+
+/// Extract trimmed text of a given grid line (can be negative for scrollback).
+fn line_text(st: &ShadowTerminal, line: i32) -> String {
+    let grid = st.term.grid();
+    let cols = grid.columns();
+    let row = &grid[Line(line)];
+    let mut s = String::new();
+    for col in 0..cols {
+        let cell = &row[Column(col)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        s.push(cell.c);
+        if let Some(zw) = cell.zerowidth() {
+            for &c in zw {
+                s.push(c);
+            }
+        }
+    }
+    s.trim_end().to_owned()
+}
+
+/// Assert two cells are visually & semantically equivalent (character, zerowidth, fg, bg,
+/// style/wrap/wide flags, underline color, and hyperlink URI+ID).
+fn assert_cell_eq(a: &Cell, b: &Cell, ctx: &str) {
+    assert_eq!(a.c, b.c, "char mismatch at {ctx}");
+    assert_eq!(
+        a.zerowidth().unwrap_or(&[]),
+        b.zerowidth().unwrap_or(&[]),
+        "zerowidth mismatch at {ctx}"
+    );
+    assert_eq!(a.fg, b.fg, "fg mismatch at {ctx}");
+    assert_eq!(a.bg, b.bg, "bg mismatch at {ctx}");
+    assert_eq!(a.flags, b.flags, "flags mismatch at {ctx}");
+    assert_eq!(
+        a.underline_color(),
+        b.underline_color(),
+        "underline_color mismatch at {ctx}"
+    );
+    assert_eq!(
+        a.hyperlink().as_ref().map(|h| (h.id(), h.uri())),
+        b.hyperlink().as_ref().map(|h| (h.id(), h.uri())),
+        "hyperlink mismatch at {ctx}"
+    );
+}
+
+/// Assert two terminals have identical active grid (including every scrollback row & visible row),
+/// cursor position, cursor style, cursor template brush, TermMode, and SidecarState.
+fn assert_grids_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
+    let ga = a.term.grid();
+    let gb = b.term.grid();
+    assert_eq!(ga.columns(), gb.columns(), "{label}: cols mismatch");
+    assert_eq!(ga.screen_lines(), gb.screen_lines(), "{label}: rows mismatch");
+    assert_eq!(
+        ga.history_size(),
+        gb.history_size(),
+        "{label}: history_size mismatch"
+    );
+
+    let history = ga.history_size() as i32;
+    let rows = ga.screen_lines() as i32;
+    let cols = ga.columns();
+
+    for line in -history..rows {
+        let ra = &ga[Line(line)];
+        let rb = &gb[Line(line)];
+        for col in 0..cols {
+            let ca = &ra[Column(col)];
+            let cb = &rb[Column(col)];
+            let ctx = format!("{label} line={line} col={col}");
+            assert_cell_eq(ca, cb, &ctx);
+        }
+    }
+
+    assert_eq!(
+        ga.cursor.point, gb.cursor.point,
+        "{label}: cursor point mismatch"
+    );
+}
+
+fn assert_modes_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
+    assert_eq!(a.term.mode(), b.term.mode(), "{label}: TermMode mismatch");
+    assert_eq!(
+        a.term.cursor_style(),
+        b.term.cursor_style(),
+        "{label}: cursor_style mismatch"
+    );
+    assert_eq!(
+        a.sidecar.mouse_x10, b.sidecar.mouse_x10,
+        "{label}: mouse_x10 mismatch"
+    );
+    assert_eq!(
+        a.sidecar.ext_mouse_encoding, b.sidecar.ext_mouse_encoding,
+        "{label}: ext_mouse_encoding mismatch"
+    );
+    assert_eq!(
+        a.sidecar.scroll_region, b.sidecar.scroll_region,
+        "{label}: scroll_region mismatch"
+    );
+    assert_eq!(
+        a.sidecar.sync_output, b.sidecar.sync_output,
+        "{label}: sync_output mismatch"
+    );
+    assert_eq!(
+        a.sidecar.kitty_primary, b.sidecar.kitty_primary,
+        "{label}: kitty_primary mismatch"
+    );
+    assert_eq!(
+        a.sidecar.kitty_alt, b.sidecar.kitty_alt,
+        "{label}: kitty_alt mismatch"
+    );
+    assert_eq!(
+        a.sidecar.modify_other_keys, b.sidecar.modify_other_keys,
+        "{label}: modify_other_keys mismatch"
+    );
+    assert_eq!(a.sidecar.title, b.sidecar.title, "{label}: title mismatch");
+    assert_eq!(
+        a.cleanup_state(),
+        b.cleanup_state(),
+        "{label}: cleanup_state mismatch"
+    );
+}
+
+/// Replay `src`'s snapshot into a brand-new `ShadowTerminal` of the same dimensions and scrollback.
+fn round_trip(src: &mut ShadowTerminal) -> ShadowTerminal {
+    let snap = src.serialize_snapshot();
+    // Never emit ED 3 (`\x1b[3J`) which destroys unrelated outer terminal scrollback.
+    assert!(
+        !snap.windows(4).any(|w| w == b"\x1b[3J"),
+        "snapshot must never emit \\x1b[3J"
+    );
+    let mut dst = ShadowTerminal::new(src.cols, src.rows, src.scrollback);
+    dst.process_output(&snap);
+    dst
+}
+
+#[test]
+fn test_cell_size_and_send_bound() {
+    fn assert_send<T: Send>() {}
+    assert_send::<ShadowTerminal>();
+    assert_eq!(std::mem::size_of::<Cell>(), 24);
+    let sz = TermSize { cols: 80, rows: 24 };
+    assert_eq!(sz, TermSize { cols: 80, rows: 24 });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Primary scrollback injection math + round-trip cell-by-cell equivalence
+// ---------------------------------------------------------------------------
+#[test]
+fn test_primary_scrollback_math_and_round_trip() {
+    let mut src = ShadowTerminal::new(40, 5, ScrollbackLimit::Lines(100));
+    // Write 12 lines (0..12): 0..7 land in scrollback (H = 7), 7..12 on viewport?
+    // Actually line 11 ends with \r\n -> cursor sits on row 4 (empty), so:
+    // lines 0..8 -> scrollback (H = 8), lines 8,9,10,11,"" -> visible rows 0..5.
+    let mut input = String::new();
+    for i in 0..12 {
+        input.push_str(&format!("row-{i:02}\r\n"));
+    }
+    input.push_str("prompt$ ");
+    src.process_output(input.as_bytes());
+
+    let stats = src.stats();
+    assert_eq!(stats.cols, 40);
+    assert_eq!(stats.rows, 5);
+    assert_eq!(stats.history_lines, 8);
+    assert_eq!(stats.max_history_lines, 100);
+    assert!(!stats.alt_screen);
+
+    assert_eq!(line_text(&src, -8), "row-00");
+    assert_eq!(line_text(&src, -1), "row-07");
+    assert_eq!(line_text(&src, 0), "row-08");
+    assert_eq!(line_text(&src, 3), "row-11");
+    assert_eq!(line_text(&src, 4), "prompt$");
+
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "primary_scrollback_h_gt_0");
+    assert_modes_equal(&src, &dst, "primary_scrollback_h_gt_0");
+    assert_eq!(dst.stats().history_lines, 8);
+}
+
+#[test]
+fn test_primary_zero_history_and_bottom_right_no_extra_scroll() {
+    // H == 0, sparse lines
+    let mut src = ShadowTerminal::new(20, 6, ScrollbackLimit::Lines(50));
+    src.process_output(b"\x1b[3;1Hline-3\x1b[5;4Hxy");
+    assert_eq!(src.stats().history_lines, 0);
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "h_eq_0_sparse");
+    assert_eq!(dst.stats().history_lines, 0);
+
+    // Bottom-right cell (R-1, C-1) occupied without wrapping/scrolling
+    let mut br = ShadowTerminal::new(10, 4, ScrollbackLimit::Lines(50));
+    br.process_output(b"1111111111\r\n2222222222\r\n3333333333\r\n4444444444");
+    assert_eq!(br.stats().history_lines, 0);
+    assert_eq!(line_text(&br, 3), "4444444444");
+    let br_dst = round_trip(&mut br);
+    assert_grids_equal(&br, &br_dst, "bottom_right_primary");
+    assert_eq!(br_dst.stats().history_lines, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 2. \r in-place progress bar (1000 updates -> 1 line, exact content)
+// ---------------------------------------------------------------------------
+#[test]
+fn test_cr_progress_bar_1000_updates() {
+    let mut src = ShadowTerminal::new(60, 10, ScrollbackLimit::Lines(100));
+    src.process_output(b"Downloading package...\r\n");
+    for i in 0..=1000 {
+        let pct = i / 10;
+        let line = format!("\rProgress: [{i:04}/1000] {pct:3}%   ");
+        src.process_output(line.as_bytes());
+    }
+
+    assert_eq!(src.stats().history_lines, 0);
+    assert_eq!(line_text(&src, 0), "Downloading package...");
+    assert_eq!(line_text(&src, 1), "Progress: [1000/1000] 100%");
+    assert_eq!(line_text(&src, 2), "");
+    assert_eq!(src.term.grid().cursor.point.line, Line(1));
+
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "cr_progress_bar");
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wide chars (CJK, Emoji, LEADING_WIDE_CHAR_SPACER) & zero-width combining
+// ---------------------------------------------------------------------------
+#[test]
+fn test_wide_chars_leading_spacer_and_zerowidth_combining() {
+    // Odd column width (9) so a wide char at col 8 forces LEADING_WIDE_CHAR_SPACER + WRAPLINE!
+    let mut src = ShadowTerminal::new(9, 6, ScrollbackLimit::Lines(50));
+    // 8 ASCII chars fill cols 0..8, then '中' doesn't fit at col 8 -> spacer at (0,8), '中' at (1,0..2)
+    src.process_output("12345678中文🚀\r\n".as_bytes());
+    // Combining acute accent + Emoji ZWJ family
+    src.process_output("caf\u{0065}\u{0301} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}".as_bytes());
+
+    // Verify LEADING_WIDE_CHAR_SPACER + WRAPLINE was indeed produced at (0, 8)
+    let spacer_cell = &src.term.grid()[Line(0)][Column(8)];
+    assert!(spacer_cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+    assert!(spacer_cell.flags.contains(Flags::WRAPLINE));
+    assert_eq!(src.term.grid()[Line(1)][Column(0)].c, '中');
+    assert!(src.term.grid()[Line(1)][Column(0)]
+        .flags
+        .contains(Flags::WIDE_CHAR));
+    assert!(src.term.grid()[Line(1)][Column(1)]
+        .flags
+        .contains(Flags::WIDE_CHAR_SPACER));
+
+    // Verify combining mark on 'e'
+    assert_eq!(src.term.grid()[Line(2)][Column(3)].c, 'e');
+    assert_eq!(
+        src.term.grid()[Line(2)][Column(3)].zerowidth(),
+        Some(&['\u{0301}'][..])
+    );
+
+    // Verify Emoji ZWJ stored in zerowidth of first emoji cell
+    assert_eq!(src.term.grid()[Line(2)][Column(5)].c, '\u{1f468}');
+    assert_eq!(
+        src.term.grid()[Line(2)][Column(5)].zerowidth(),
+        Some(&['\u{200d}'][..])
+    );
+
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "wide_and_combining");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Colors (RGB/256/16), all SGR styles, SGR 58, BCE spaces, OSC 8, active brush
+// ---------------------------------------------------------------------------
+#[test]
+fn test_colors_all_sgr_styles_bce_and_osc8() {
+    let mut src = ShadowTerminal::new(80, 12, ScrollbackLimit::Lines(50));
+
+    // Row 0: TrueColor fg + 256 bg + Bold + Italic + Undercurl + RGB underline color (SGR 58)
+    src.process_output(
+        b"\x1b[1;3;4:3;38;2;12;34;56;48;5;208;58:2::255:0:128mStyled\x1b[0m\r\n",
+    );
+    // Row 1: Dim, DoubleUnderline, Dotted, Dashed, Inverse, Hidden, Strikeout, 16 colors
+    src.process_output(
+        b"\x1b[2;31;42mDim\x1b[22;1;91;102mBrightBold\x1b[4:2;58:5:196mDbl\x1b[4:4mDot\x1b[4:5mDash\x1b[24;7;8;9mInvHidStr\x1b[0m\r\n",
+    );
+    // Row 2: BCE boundary - trailing spaces with colored background, then newline; Row 3 must have default bg!
+    src.process_output(b"\x1b[44mBlueText   \r\n");
+    src.process_output(b"\x1b[0mCleanNextLine\r\n");
+    // Row 4: Trailing colored/inverse/underlined/strikeout spaces preserved
+    src.process_output(b"A\x1b[41m   \x1b[0m\x1b[7m  \x1b[0m\x1b[4m  \x1b[0m\x1b[9m  \x1b[0m\r\n");
+    // Row 5: OSC 8 hyperlinks (explicit id + implicit id)
+    src.process_output(
+        b"\x1b]8;id=doc1;https://example.com/a\x1b\\LinkA\x1b]8;;\x1b\\ plain \x1b]8;;https://example.com/b\x1b\\LinkB\x1b]8;;\x1b\\\r\n",
+    );
+    // Row 6: Leave active cursor.template pen non-default (fg RGB + bold + OSC 8 open!)
+    src.process_output(b"\x1b[1;38;2;99;88;77m\x1b]8;id=open;https://open.example\x1b\\tail");
+
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "colors_sgr_bce_osc8");
+
+    // Verify Row 3 (CleanNextLine) did NOT get polluted by Row 2's blue background (BCE)
+    assert_eq!(
+        dst.term.grid()[Line(3)][Column(0)].bg,
+        Color::Named(NamedColor::Background)
+    );
+    // Verify Row 2 trailing blue spaces survived
+    assert_eq!(
+        dst.term.grid()[Line(2)][Column(10)].bg,
+        Color::Named(NamedColor::Blue)
+    );
+    // Verify SGR 58 RGB underline color survived
+    assert_eq!(
+        dst.term.grid()[Line(0)][Column(0)].underline_color(),
+        Some(Color::Spec(Rgb { r: 255, g: 0, b: 128 }))
+    );
+    // Verify OSC 8 explicit id & URI survived
+    let link = dst.term.grid()[Line(5)][Column(0)]
+        .hyperlink()
+        .expect("OSC 8 link must survive");
+    assert_eq!(link.id(), "doc1");
+    assert_eq!(link.uri(), "https://example.com/a");
+
+    // Verify active cursor.template brush (SGR + OSC 8) survived for subsequent live bytes!
+    let mut dst = dst;
+    src.process_output(b"LIVE");
+    dst.process_output(b"LIVE");
+    assert_grids_equal(&src, &dst, "post_snapshot_live_brush_continuation");
+}
+
+// ---------------------------------------------------------------------------
+// 5. WRAPLINE soft-wrap preservation + Resize Reflow (narrow->wide & wide->narrow)
+// ---------------------------------------------------------------------------
+#[test]
+fn test_wrapline_preservation_and_resize_reflow() {
+    let mut src = ShadowTerminal::new(10, 6, ScrollbackLimit::Lines(50));
+    // 25 chars wrap across 3 rows: [0..10] (WRAPLINE), [10..20] (WRAPLINE), [20..25]
+    src.process_output(b"abcdefghijKLMNOPQRST12345\r\n");
+    // Also test a WRAPLINE row followed by an empty-looking wrapped row (10 chars + space)
+    src.process_output(b"0123456789 ");
+
+    assert!(src.term.grid()[Line(0)][Column(9)]
+        .flags
+        .contains(Flags::WRAPLINE));
+    assert!(src.term.grid()[Line(1)][Column(9)]
+        .flags
+        .contains(Flags::WRAPLINE));
+    assert!(!src.term.grid()[Line(2)][Column(9)]
+        .flags
+        .contains(Flags::WRAPLINE));
+    assert!(src.term.grid()[Line(3)][Column(9)]
+        .flags
+        .contains(Flags::WRAPLINE));
+
+    // Round-trip BEFORE resize
+    let mut dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "wrapline_before_resize");
+
+    // Narrow -> Wide reflow (10 -> 30): wrapped 3 rows merge back into 1 logical row!
+    assert!(src.resize(30, 6));
+    assert!(dst.resize(30, 6));
+    assert_eq!(line_text(&src, 0), "abcdefghijKLMNOPQRST12345");
+    assert_eq!(line_text(&dst, 0), "abcdefghijKLMNOPQRST12345");
+    assert_grids_equal(&src, &dst, "reflow_narrow_to_wide");
+
+    // Wide -> Narrow reflow (30 -> 8)
+    assert!(src.resize(8, 10));
+    let dst_narrow = round_trip(&mut src);
+    assert_grids_equal(&src, &dst_narrow, "reflow_wide_to_narrow");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Alt Screen (?1049 / ?1047 / ?47) + idempotency + resize in Alt + round-trip
+// ---------------------------------------------------------------------------
+#[test]
+fn test_alt_screen_1049_double_buffer_resize_and_return_to_primary() {
+    let mut src = ShadowTerminal::new(30, 6, ScrollbackLimit::Lines(100));
+    // Populate Primary scrollback + Primary viewport
+    for i in 0..10 {
+        src.process_output(format!("prim-{i:02}\r\n").as_bytes());
+    }
+    src.process_output(b"PRIMARY_PROMPT> ");
+    // Push Kitty keyboard mode 1 on Primary before entering Alt
+    src.process_output(b"\x1b[>1u");
+
+    let prim_hist_before = src.stats().history_lines;
+    assert!(prim_hist_before > 0);
+
+    // Enter Alt Screen (?1049h) + duplicate ?1049h/?1047h/?47h must be idempotent!
+    src.process_output(b"\x1b[?1049h");
+    src.process_output(b"\x1b[?1049h\x1b[?1047h\x1b[?47h");
+    assert!(src.stats().alt_screen);
+
+    // Paint Alt screen including bottom-right cell (R-1, C-1) and modes
+    src.process_output(b"\x1b[1;1H\x1b[32mVIM_TOP\x1b[0m");
+    src.process_output(b"\x1b[6;25HBOTTOM"); // reaches col 30 (R-1, C-1)!
+    src.process_output(b"\x1b[3;5H");
+    src.process_output(b"\x1b[>5u\x1b[?1002h\x1b[?1006h\x1b]2;nvim foo.rs\x07");
+
+    // Resize while in Alt Screen (30x6 -> 36x8)
+    assert!(src.resize(36, 8));
+    assert!(src.stats().alt_screen);
+    // Write bottom-right wide char at (7, 34..36) on the resized Alt Screen
+    src.process_output(b"\x1b[8;35H\xe4\xb8\xad");
+    src.process_output(b"\x1b[2;4H");
+
+    // Round-trip while in Alt Screen
+    let mut dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "alt_screen_active");
+    assert_modes_equal(&src, &dst, "alt_screen_active");
+    assert!(dst.stats().alt_screen);
+    assert_eq!(dst.stats().title.as_deref(), Some("nvim foo.rs"));
+
+    // Now exit Alt Screen on BOTH src and dst -> Primary screen, cursor, Kitty stack,
+    // and full Primary scrollback must be 100% lossless!
+    src.process_output(b"\x1b[?1049l");
+    dst.process_output(b"\x1b[?1049l");
+    assert!(!src.stats().alt_screen);
+    assert!(!dst.stats().alt_screen);
+
+    assert_grids_equal(&src, &dst, "after_alt_screen_exit_primary");
+    assert_modes_equal(&src, &dst, "after_alt_screen_exit_primary");
+    assert_eq!(line_text(&dst, -(dst.stats().history_lines as i32)), "prim-00");
+    assert!(dst.kitty_keyboard_active()); // Primary's Kitty mode 1 survived!
+}
+
+#[test]
+fn test_alt_screen_47_vs_1047_and_idempotency() {
+    let mut st = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(20));
+    st.process_output(b"primary-line");
+
+    // Leaving alt while on primary is idempotent no-op
+    st.process_output(b"\x1b[?1049l\x1b[?1047l\x1b[?47l");
+    assert!(!st.stats().alt_screen);
+    assert_eq!(line_text(&st, 0), "primary-line");
+
+    // ?47h enters alt, writes content; ?47l leaves alt while PRESERVING alt contents
+    st.process_output(b"\x1b[?47h\x1b[1;1Halt-47-saved");
+    assert!(st.stats().alt_screen);
+    assert_eq!(line_text(&st, 0), "alt-47-saved");
+    st.process_output(b"\x1b[?47h"); // idempotent!
+    assert!(st.stats().alt_screen);
+    st.process_output(b"\x1b[?47l");
+    assert!(!st.stats().alt_screen);
+    assert_eq!(line_text(&st, 0), "primary-line");
+
+    // Re-enter via ?47h -> previous alt screen content is preserved!
+    st.process_output(b"\x1b[?47h");
+    assert!(st.stats().alt_screen);
+    assert_eq!(line_text(&st, 0), "alt-47-saved");
+
+    // Exit via ?1047l -> clears alt screen; re-entering ?47h starts clean!
+    st.process_output(b"\x1b[?1047l");
+    assert!(!st.stats().alt_screen);
+    st.process_output(b"\x1b[?47h");
+    assert!(st.stats().alt_screen);
+    assert_eq!(line_text(&st, 0), "");
+}
+
+// ---------------------------------------------------------------------------
+// 7. All terminal modes, DECSTBM+DECOM, Kitty stacks, modifyOtherKeys, RIS, ?2026
+// ---------------------------------------------------------------------------
+#[test]
+fn test_decstbm_and_decom_relative_cursor_round_trip() {
+    let mut src = ShadowTerminal::new(30, 10, ScrollbackLimit::Lines(20));
+    src.process_output(b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7");
+    // Set scroll region rows 3..=8 (1-based) and enable DECOM (?6h), then CUP 2;5 (relative -> abs row 4, col 5)
+    src.process_output(b"\x1b[3;8r\x1b[?6h\x1b[2;5H");
+
+    assert_eq!(src.sidecar.scroll_region, Some((3, 8)));
+    assert!(src.term.mode().contains(TermMode::ORIGIN));
+    // 0-based absolute line = (3 - 1) + (2 - 1) = 3, col = 4
+    assert_eq!(src.term.grid().cursor.point.line, Line(3));
+    assert_eq!(src.term.grid().cursor.point.column, Column(4));
+    assert!(src.cleanup_state().has_scroll_region);
+
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "decstbm_decom");
+    assert_modes_equal(&src, &dst, "decstbm_decom");
+    assert_eq!(dst.term.grid().cursor.point.line, Line(3));
+    assert_eq!(dst.term.grid().cursor.point.column, Column(4));
+}
+
+#[test]
+fn test_all_input_mouse_cursor_title_kitty_modify_other_keys_and_ris() {
+    let mut src = ShadowTerminal::new(40, 8, ScrollbackLimit::Lines(20));
+
+    // Set DECAWM off (?7l), DECCKM (?1h), DECKPAM (ESC =), hidden cursor (?25l),
+    // DECSCUSR steady beam (6 q), mouse ?1003 + ?1016 (SGR-Pixels), bracketed paste ?2004,
+    // focus ?1004, modifyOtherKeys level 2, title push/set, Kitty stack multi-push + CSI = union
+    src.process_output(
+        b"\x1b[?7l\x1b[?1h\x1b=\x1b[?25l\x1b[6 q\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1016h\
+          \x1b[?2004h\x1b[?1004h\x1b[>4;2m\x1b]0;first-title\x07\x1b[22t\x1b]2;second-title\x07\
+          \x1b[>1u\x1b[>3u\x1b[=4;2u",
+    );
+
+    assert!(!src.term.mode().contains(TermMode::LINE_WRAP));
+    assert!(src.term.mode().contains(TermMode::APP_CURSOR));
+    assert!(src.term.mode().contains(TermMode::APP_KEYPAD));
+    assert!(!src.term.mode().contains(TermMode::SHOW_CURSOR));
+    assert_eq!(
+        src.term.cursor_style(),
+        CursorStyle {
+            shape: CursorShape::Beam,
+            blinking: false
+        }
+    );
+    assert!(src.term.mode().contains(TermMode::MOUSE_MOTION));
+    assert!(!src.term.mode().contains(TermMode::MOUSE_REPORT_CLICK));
+    assert_eq!(src.sidecar.ext_mouse_encoding, Some(ExtMouseEncoding::SgrPixels));
+    assert!(!src.term.mode().contains(TermMode::SGR_MOUSE));
+    assert!(src.kitty_keyboard_active());
+    assert_eq!(src.cleanup_state().kitty_keyboard_depth, 2);
+    assert_eq!(src.stats().title.as_deref(), Some("second-title"));
+    assert_eq!(src.sidecar.modify_other_keys, ModifyOtherKeys::EnableAll);
+
+    // Round-trip all of these modes!
+    let mut dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "all_modes_round_trip");
+    assert_modes_equal(&src, &dst, "all_modes_round_trip");
+
+    // Verify popping 1 Kitty layer on dst falls back to layer 0 (flags = 1)
+    dst.process_output(b"\x1b[<1u");
+    assert!(dst.kitty_keyboard_active());
+    assert_eq!(dst.cleanup_state().kitty_keyboard_depth, 1);
+    dst.process_output(b"\x1b[<1u");
+    assert!(!dst.kitty_keyboard_active());
+    assert_eq!(dst.cleanup_state().kitty_keyboard_depth, 0);
+
+    // Test title pop (CSI 23 t) on src
+    src.process_output(b"\x1b[23t");
+    assert_eq!(src.stats().title.as_deref(), Some("first-title"));
+
+    // Test X10 (?9) and URXVT (?1015) mutual exclusion
+    src.process_output(b"\x1b[?9h\x1b[?1015h");
+    assert!(src.sidecar.mouse_x10);
+    assert!(!src.term.mode().intersects(TermMode::MOUSE_MODE));
+    assert_eq!(src.sidecar.ext_mouse_encoding, Some(ExtMouseEncoding::Urxvt));
+    let dst_x10 = round_trip(&mut src);
+    assert_modes_equal(&src, &dst_x10, "x10_urxvt_round_trip");
+
+    // Test ESC c (RIS) completely resets Term + SidecarState!
+    src.process_output(b"\x1bc");
+    let clean = src.cleanup_state();
+    assert!(!clean.alt_screen);
+    assert!(!clean.has_scroll_region);
+    assert_eq!(clean.kitty_keyboard_depth, 0);
+    assert!(!clean.mouse_active);
+    assert!(!clean.bracketed_paste);
+    assert!(!clean.focus_events);
+    assert!(!clean.app_cursor);
+    assert!(!clean.app_keypad);
+    assert!(!clean.modify_other_keys);
+    assert!(!clean.sync_output);
+    assert_eq!(src.stats().title, None);
+    assert!(!src.kitty_keyboard_active());
+}
+
+#[test]
+fn test_kitty_stack_overflow_bounded_no_upstream_panic() {
+    // Upstream alacritty_terminal 0.26.0 panics if > 4096 Kitty pushes occur with empty title_stack!
+    let mut st = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(10));
+    let mut burst = Vec::new();
+    for i in 0..5000u32 {
+        let flags = (i % 31) + 1;
+        burst.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+    }
+    st.process_output(&burst);
+
+    assert!(st.kitty_keyboard_active());
+    assert_eq!(st.cleanup_state().kitty_keyboard_depth, 64);
+    let dst = round_trip(&mut st);
+    assert_modes_equal(&st, &dst, "kitty_bounded_64");
+}
+
+#[test]
+fn test_synchronized_output_2026_closed_open_and_expired() {
+    let mut st = ShadowTerminal::new(30, 5, ScrollbackLimit::Lines(10));
+
+    // Normal closed ?2026h..l frame
+    st.process_output(b"\x1b[?2026hHello Sync\x1b[?2026l");
+    assert!(!st.cleanup_state().sync_output);
+    assert_eq!(line_text(&st, 0), "Hello Sync");
+    let snap = st.serialize_snapshot();
+    assert!(snap.ends_with(b"\x1b[?2026l"));
+
+    // Fresh unclosed ?2026h frame: snapshot commits current frame and preserves open ?2026h state
+    st.process_output(b"\x1b[?2026hBuffered");
+    assert!(st.cleanup_state().sync_output);
+    let snap_open = st.serialize_snapshot();
+    assert!(snap_open.ends_with(b"\x1b[?2026l\x1b[?2026h"));
+
+    // Round-trip applies "Hello Sync" immediately AND preserves sync_output == true
+    let mut dst = ShadowTerminal::new(30, 5, ScrollbackLimit::Lines(10));
+    dst.process_output(&snap_open);
+    assert_eq!(line_text(&dst, 0), "Hello Sync");
+    assert!(dst.cleanup_state().sync_output);
+
+    // Wait past vte's 150ms SYNC_UPDATE_TIMEOUT: serialize_snapshot must flush expired sync buffer!
+    thread::sleep(Duration::from_millis(180));
+    let snap_after_expire = st.serialize_snapshot();
+    assert!(!st.cleanup_state().sync_output);
+    assert!(snap_after_expire.ends_with(b"\x1b[?2026l"));
+    assert_eq!(line_text(&st, 0), "Hello SyncBuffered");
+}
+
+// ---------------------------------------------------------------------------
+// 8. 0x0 / 1x1 safety + ScrollbackLimit::Lines / Bytes / 0 bounded capacity (100k lines)
+// ---------------------------------------------------------------------------
+#[test]
+fn test_zero_and_tiny_dimensions_safety() {
+    let mut s00 = ShadowTerminal::new(0, 0, ScrollbackLimit::Lines(10));
+    assert_eq!(s00.stats().cols, 2);
+    assert_eq!(s00.stats().rows, 1);
+
+    let s10 = ShadowTerminal::new(1, 0, ScrollbackLimit::Lines(10));
+    assert_eq!(s10.stats().cols, 2);
+    assert_eq!(s10.stats().rows, 1);
+
+    let s11 = ShadowTerminal::new(1, 1, ScrollbackLimit::Lines(10));
+    assert_eq!(s11.stats().cols, 2);
+    assert_eq!(s11.stats().rows, 1);
+
+    // Set a scroll region on a 20x10 terminal, then attempt 0x0 / 0xN / Nx0 resizes
+    let mut st = ShadowTerminal::new(20, 10, ScrollbackLimit::Lines(20));
+    st.process_output(b"\x1b[2;8rhello");
+    assert!(!st.resize(0, 0));
+    assert!(!st.resize(0, 10));
+    assert!(!st.resize(20, 0));
+    assert!(!st.resize(20, 10)); // unchanged -> false, preserves scroll_region
+    assert_eq!(st.stats().cols, 20);
+    assert_eq!(st.stats().rows, 10);
+    assert_eq!(st.sidecar.scroll_region, Some((2, 8)));
+
+    // cols == 1 clamps to 2
+    assert!(st.resize(1, 5));
+    assert_eq!(st.stats().cols, 2);
+    assert_eq!(st.stats().rows, 5);
+    assert_eq!(st.sidecar.scroll_region, None);
+
+    // Works safely with output & snapshot at 2x1
+    s00.process_output(b"ab\r\ncd");
+    let dst = round_trip(&mut s00);
+    assert_grids_equal(&s00, &dst, "tiny_2x1_round_trip");
+}
+
+#[test]
+fn test_scrollback_limits_100k_lines_and_bytes_resize_in_alt() {
+    // 8a. ScrollbackLimit::Lines(500) with 100,000 lines fed
+    let mut st = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(500));
+    let mut chunk = String::with_capacity(16 * 1024);
+    for i in 0..100_000usize {
+        use std::fmt::Write;
+        let _ = writeln!(chunk, "L{i:06}\r");
+        if chunk.len() >= 16 * 1024 {
+            st.process_output(chunk.as_bytes());
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        st.process_output(chunk.as_bytes());
+    }
+    assert_eq!(st.stats().history_lines, 500);
+    assert_eq!(st.stats().max_history_lines, 500);
+    assert_eq!(line_text(&st, 8), "L099999");
+
+    // 8b. ScrollbackLimit::Lines(0) & Bytes(0) disable history cleanly without panic
+    let mut zero_lines = ShadowTerminal::new(40, 5, ScrollbackLimit::Lines(0));
+    for i in 0..50 {
+        zero_lines.process_output(format!("z-{i}\r\n").as_bytes());
+    }
+    assert_eq!(zero_lines.stats().history_lines, 0);
+    assert_eq!(zero_lines.stats().max_history_lines, 0);
+    let zero_dst = round_trip(&mut zero_lines);
+    assert_grids_equal(&zero_lines, &zero_dst, "zero_lines_scrollback");
+
+    let mut zero_bytes = ShadowTerminal::new(40, 5, ScrollbackLimit::Bytes(0));
+    zero_bytes.process_output(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    assert_eq!(zero_bytes.stats().history_lines, 0);
+    assert_eq!(zero_bytes.stats().max_history_lines, 0);
+
+    // 8c. ScrollbackLimit::Bytes(B) formula: bytes_per_row = cols * 24 + 32
+    // At cols=40: bytes_per_row = 40*24 + 32 = 992 -> 20_000 / 992 = 20 lines
+    let mut by = ShadowTerminal::new(40, 5, ScrollbackLimit::Bytes(20_000));
+    assert_eq!(by.stats().max_history_lines, 20);
+    for i in 0..100 {
+        by.process_output(format!("b-{i:03}\r\n").as_bytes());
+    }
+    assert_eq!(by.stats().history_lines, 20);
+
+    // Enter Alt Screen and widen to cols=80 -> bytes_per_row = 80*24 + 32 = 1952 -> 20_000 / 1952 = 10 lines!
+    // Primary grid's history limit MUST be updated even while in Alt Screen!
+    by.process_output(b"\x1b[?1049hALT");
+    assert!(by.resize(80, 5));
+    assert_eq!(by.stats().max_history_lines, 10);
+    assert!(by.stats().history_lines <= 10);
+
+    // Exit Alt Screen and verify Primary history is actually capped at 10!
+    by.process_output(b"\x1b[?1049l");
+    assert_eq!(by.term.grid().history_size(), 10);
+    assert_eq!(by.stats().history_lines, 10);
+
+    // Tiny non-zero byte budget clamps to at least 1 line
+    let tiny = ShadowTerminal::new(80, 5, ScrollbackLimit::Bytes(1));
+    assert_eq!(tiny.stats().max_history_lines, 1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Offline terminal queries (CSI 5n, CSI 6n, CSI c, DECRQM, Kitty, modifyOtherKeys)
+// ---------------------------------------------------------------------------
+#[test]
+fn test_offline_pty_write_queries() {
+    let mut st = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(10));
+    st.process_output(b"\x1b[4;7H\x1b[>3u\x1b[>4;2m\x1b[?1016h");
+
+    let replies = st.process_output(
+        b"\x1b[5n\x1b[6n\x1b[c\x1b[?u\x1b[?4m\x1b[?1016$p\x1b[18t",
+    );
+
+    assert_eq!(replies.len(), 7);
+    assert_eq!(replies[0], b"\x1b[0n");
+    assert_eq!(replies[1], b"\x1b[4;7R");
+    assert_eq!(replies[2], b"\x1b[?6c");
+    assert_eq!(replies[3], b"\x1b[?3u");
+    assert_eq!(replies[4], b"\x1b[>4;2m");
+    assert_eq!(replies[5], b"\x1b[?1016;1$y");
+    assert_eq!(replies[6], b"\x1b[8;24;80t");
+
+    // Subsequent call with plain text produces no stale replies
+    assert!(st.process_output(b"plain text").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 10. serialize_snapshot idempotency & render_detach_cleanup verification
+// ---------------------------------------------------------------------------
+#[test]
+fn test_serialize_snapshot_idempotency_primary_and_alt() {
+    let mut st = ShadowTerminal::new(30, 6, ScrollbackLimit::Lines(50));
+    for i in 0..10 {
+        st.process_output(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    st.process_output(b"\x1b[31mPrimary\x1b[0m");
+
+    let snap1 = st.serialize_snapshot();
+    let snap2 = st.serialize_snapshot();
+    assert_eq!(snap1, snap2, "Primary serialize_snapshot must be idempotent");
+
+    // Now enter Alt Screen with Kitty CSI= override + modes + scroll region
+    st.process_output(b"\x1b[?1049h\x1b[1;1HAltContent\x1b[2;5r\x1b[>1u\x1b[=5;1u\x1b[?1002h");
+    let alt_snap1 = st.serialize_snapshot();
+    let alt_snap2 = st.serialize_snapshot();
+    assert_eq!(alt_snap1, alt_snap2, "Alt serialize_snapshot must be idempotent");
+}
+
+#[test]
+fn test_render_detach_cleanup_known_and_unknown_and_replay() {
+    // Minimal clean state -> must NOT emit ?1049l, ?1047l, \x1b[r, or Kitty pop
+    let idle = DetachCleanupState {
+        alt_screen: false,
+        has_scroll_region: false,
+        kitty_keyboard_depth: 0,
+        mouse_active: false,
+        bracketed_paste: false,
+        focus_events: false,
+        app_cursor: false,
+        app_keypad: false,
+        modify_other_keys: false,
+        sync_output: false,
+    };
+    let idle_seq = String::from_utf8(ShadowTerminal::render_detach_cleanup(Some(idle))).unwrap();
+    assert!(!idle_seq.contains("\x1b[?1049l"));
+    assert!(!idle_seq.contains("\x1b[?1047l"));
+    assert!(!idle_seq.contains("\x1b[r"));
+    assert!(!idle_seq.contains("\x1b[<"));
+    assert!(idle_seq.contains("\x1b[0m\x1b[?6l\x1b[?7h\x1b[0 q\x1b[?25h"));
+
+    // Dirty state -> emits targeted cleanup including ?1049l, \x1b[r, \x1b[<3u, mouse/paste/focus/etc.
+    let mut dirty = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(20));
+    dirty.process_output(
+        b"primary\r\n\x1b[?1049hALT\x1b[2;8r\x1b[?6h\x1b[?7l\x1b[?25l\x1b[6 q\
+          \x1b[>1u\x1b[>2u\x1b[>3u\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\
+          \x1b[?1h\x1b=\x1b[>4;2m\x1b[?2026h",
+    );
+    let state = dirty.cleanup_state();
+    assert!(state.alt_screen);
+    assert!(state.has_scroll_region);
+    assert_eq!(state.kitty_keyboard_depth, 3);
+    assert!(state.mouse_active);
+    assert!(state.bracketed_paste);
+    assert!(state.focus_events);
+    assert!(state.app_cursor);
+    assert!(state.app_keypad);
+    assert!(state.modify_other_keys);
+    assert!(state.sync_output);
+
+    let cleanup = ShadowTerminal::render_detach_cleanup(Some(state));
+    let cleanup_str = String::from_utf8(cleanup.clone()).unwrap();
+    assert!(cleanup_str.contains("\x1b[?2026l"));
+    assert!(cleanup_str.contains("\x1b[<3u"));
+    assert!(cleanup_str.contains("\x1b[?1049l"));
+    assert!(cleanup_str.contains("\x1b[r"));
+
+    // Feed cleanup directly back into `dirty` and verify ALL dirty modes are reset!
+    dirty.process_output(&cleanup);
+    let after = dirty.cleanup_state();
+    assert_eq!(after, idle);
+    assert!(dirty.term.mode().contains(TermMode::SHOW_CURSOR));
+    assert!(dirty.term.mode().contains(TermMode::LINE_WRAP));
+    assert!(!dirty.term.mode().contains(TermMode::ORIGIN));
+
+    // None (unknown/crash fallback) MUST use ?1047l and NEVER ?1049l
+    let fallback = ShadowTerminal::render_detach_cleanup(None);
+    let fallback_str = String::from_utf8(fallback.clone()).unwrap();
+    assert!(fallback_str.contains("\x1b[?1047l"));
+    assert!(!fallback_str.contains("\x1b[?1049l"));
+    assert!(fallback_str.contains("\x1b[<99u"));
+    assert!(fallback_str.contains("\x1b[?2026l"));
+    assert!(fallback_str.contains("\x1b[0m\x1b[?6l\x1b[?7h\x1b[0 q\x1b[?25h"));
+
+    // Feeding fallback into another dirty terminal also clears everything cleanly
+    let mut crashed = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(20));
+    crashed.process_output(
+        b"\x1b[?1049h\x1b[2;6r\x1b[>5u\x1b[?9h\x1b[?1015h\x1b[?2004h\x1b[?1004h\x1b[?1h\x1b=\x1b[>4;1m\x1b[?25l",
+    );
+    crashed.process_output(&fallback);
+    assert_eq!(crashed.cleanup_state(), idle);
+    assert!(crashed.term.mode().contains(TermMode::SHOW_CURSOR));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Adversarial edge-case tests
+// ---------------------------------------------------------------------------
+#[test]
+fn test_adversarial_one_byte_at_a_time_chunking() {
+    let stream = concat!(
+        "\x1b]2;开发;终端 🚀\x07",
+        "\x1b[?2026h",
+        "\x1b[38;2;10;20;30;48;5;200;1;2;3;4:3;58:2::1:2:3m你好世界\x1b[0m\r\n",
+        "\x1b]8;id=wraplink;https://stay.dev/docs\x1b\\1234567890ABCDEFGHIJ\x1b]8;;\x1b\\\r\n",
+        "\x1b[?2026l",
+        "\x1b[?1049h\x1b[2;4r\x1b[?6h\x1b[2;3HALT_CHUNK\x1b[>3u\x1b[?1002h\x1b[?1006h"
+    )
+    .as_bytes();
+
+    let mut bulk = ShadowTerminal::new(15, 6, ScrollbackLimit::Lines(50));
+    bulk.process_output(stream);
+
+    let mut bytewise = ShadowTerminal::new(15, 6, ScrollbackLimit::Lines(50));
+    for b in stream {
+        bytewise.process_output(std::slice::from_ref(b));
+    }
+
+    assert_grids_equal(&bulk, &bytewise, "bytewise_vs_bulk");
+    assert_modes_equal(&bulk, &bytewise, "bytewise_vs_bulk");
+
+    let mut dst = round_trip(&mut bytewise);
+    assert_grids_equal(&bytewise, &dst, "bytewise_round_trip_alt");
+    assert_modes_equal(&bytewise, &dst, "bytewise_round_trip_alt");
+
+    // Exit Alt and verify Primary (including soft-wrapped OSC 8 link) matches 100%
+    bytewise.process_output(b"\x1b[?1049l");
+    dst.process_output(b"\x1b[?1049l");
+    assert_grids_equal(&bytewise, &dst, "bytewise_round_trip_primary");
+    assert_modes_equal(&bytewise, &dst, "bytewise_round_trip_primary");
+}
+
+#[test]
+fn test_adversarial_bold_dim_transitions_and_all_decscusr_styles() {
+    let mut src = ShadowTerminal::new(60, 4, ScrollbackLimit::Lines(20));
+    // Exercise every Bold/Dim state transition: none -> bold -> bold+dim -> dim -> bold -> none
+    src.process_output(
+        b"N\x1b[1mB\x1b[2mBD\x1b[22;2mD\x1b[22;1mB2\x1b[22mN2\r\n",
+    );
+    // Colored WRAPLINE followed by blank wrapped row (verifies no color bleed into forced wrap cell)
+    src.process_output(format!("\x1b[44m{}\x1b[0m ", "X".repeat(60)).as_bytes());
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "bold_dim_and_colored_wrap");
+
+    // Test all DECSCUSR values 0..=6 round-trip
+    for ps in 0u8..=6 {
+        let mut t = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+        t.process_output(format!("\x1b[{ps} qhello").as_bytes());
+        let d = round_trip(&mut t);
+        assert_modes_equal(&t, &d, &format!("decscusr_{ps}"));
+    }
+}
+
+#[test]
+fn test_adversarial_scrollback_usize_max_and_alt_primary_bottom_right() {
+    let huge_lines = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(usize::MAX));
+    assert_eq!(huge_lines.stats().max_history_lines, 500_000);
+
+    let huge_bytes = ShadowTerminal::new(80, 24, ScrollbackLimit::Bytes(usize::MAX));
+    assert_eq!(huge_bytes.stats().max_history_lines, 500_000);
+
+    // Primary with H > 0 AND bottom-right cell (R-1, C-1) filled with colored wide char,
+    // plus Alt Screen with DECSTBM + DECOM + relative cursor
+    let mut src = ShadowTerminal::new(10, 4, ScrollbackLimit::Lines(50));
+    for i in 0..8 {
+        src.process_output(format!("h-{i:02}\r\n").as_bytes());
+    }
+    // Fill bottom visible row (row 3) up to col 10 with colored wide char at (3, 8..10)
+    src.process_output(b"\x1b[4;1H12345678\x1b[42m\xe4\xb8\xad\x1b[0m");
+    src.process_output(b"\x1b[2;6H"); // Primary cursor at (1, 5)
+    assert_eq!(src.stats().history_lines, 5);
+
+    // Enter Alt Screen, set DECSTBM(2, 4), enable DECOM, move to relative (2, 3) -> abs (2, 2)
+    src.process_output(b"\x1b[?1049h\x1b[1;1HALT_TOP\x1b[2;4r\x1b[?6h\x1b[2;3H");
+    let mut dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "alt_decstbm_decom_with_primary_br");
+    assert_modes_equal(&src, &dst, "alt_decstbm_decom_with_primary_br");
+
+    // Exit Alt and verify Primary scrollback, bottom-right colored wide char, and Primary cursor
+    src.process_output(b"\x1b[?1049l");
+    dst.process_output(b"\x1b[?1049l");
+    assert_grids_equal(&src, &dst, "primary_after_alt_decstbm_decom");
+    assert_eq!(dst.term.grid().cursor.point.line, Line(1));
+    assert_eq!(dst.term.grid().cursor.point.column, Column(5));
+    assert_eq!(dst.term.grid()[Line(3)][Column(8)].c, '中');
+}
+
+#[test]
+fn test_adversarial_empty_title_and_csi_2j_scrollback_preservation() {
+    let mut src = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(20));
+    src.process_output(b"\x1b]2;\x07before-clear\r\n\x1b[2J\x1b[Hafter-clear");
+    assert_eq!(src.stats().title.as_deref(), Some(""));
+    assert!(src.stats().history_lines > 0);
+    let dst = round_trip(&mut src);
+    assert_grids_equal(&src, &dst, "empty_title_and_ed2");
+    assert_modes_equal(&src, &dst, "empty_title_and_ed2");
+}
+
