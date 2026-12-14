@@ -734,11 +734,14 @@ fn run_daemon_inner(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let sock_inode = lock.sock_inode();
     if let Err(e) = lock.write_metadata(&LockMetadata {
         session: config.name.clone(),
         daemon_pid,
         child_pgid: child_pgid as u32,
         created_at,
+        sock_dev: sock_inode.map(|(d, _)| d),
+        sock_ino: sock_inode.map(|(_, i)| i),
     }) {
         let _ = pty::kill_process_group(child_pgid, libc::SIGKILL);
         cleanup_signals();

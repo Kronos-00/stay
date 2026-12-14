@@ -1201,3 +1201,230 @@ fn audit_76_outer_stdout_hard_error_enospc_reports_error_and_nonzero_exit() {
         "#76: expected explicit stdout write error on stderr, got: {stderr:?}"
     );
 }
+
+/// Helper: create a raw `AF_UNIX` `SOCK_STREAM` socket bound at `path` with mode `0600`
+/// WITHOUT calling `listen()` (exact reproducer of Codex `#111` `repro3/files.py foreign_socket`).
+fn bind_nonlistening_unix_socket(path: &Path) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(raw_fd >= 0, "socket() failed: {}", io::Error::last_os_error());
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    assert!(bytes.len() < addr.sun_path.len());
+    for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+        as libc::socklen_t;
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    assert_eq!(rc, 0, "bind() failed: {}", io::Error::last_os_error());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    fd
+}
+
+#[test]
+fn audit_111_foreign_bound_nonlistening_socket_never_deleted_by_list_or_new() {
+    use std::os::unix::fs::MetadataExt;
+
+    let rt = TestRuntimeDir::new("111f");
+    let own_sock = rt.path().join("own.sock");
+    let own_lock = rt.path().join("own.lock");
+
+    // External process binds 0600 AF_UNIX socket without listen() and without any .lock file.
+    let foreign_fd = bind_nonlistening_unix_socket(&own_sock);
+    let orig_meta = fs::symlink_metadata(&own_sock).unwrap();
+
+    // 1. `stay list` must preserve own.sock untouched.
+    let list_out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let after_list = fs::symlink_metadata(&own_sock).unwrap();
+    assert_eq!(
+        (after_list.dev(), after_list.ino()),
+        (orig_meta.dev(), orig_meta.ino()),
+        "#111: stay list altered or removed foreign own.sock"
+    );
+
+    // 2. `stay new own -- /bin/true` must fail non-zero, preserve own.sock with identical inode,
+    //    and roll back own.lock cleanly.
+    let new_out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "new", "own", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(
+        !new_out.status.success(),
+        "#111: stay new must fail when foreign own.sock exists without stay lock provenance"
+    );
+    let after_new = fs::symlink_metadata(&own_sock).unwrap();
+    assert_eq!(
+        (after_new.dev(), after_new.ino()),
+        (orig_meta.dev(), orig_meta.ino()),
+        "#111: stay new deleted or replaced foreign own.sock!"
+    );
+    assert!(
+        !own_lock.exists(),
+        "#111: failed stay new must roll back newly created own.lock"
+    );
+
+    // 3. Original external socket FD must still be able to listen() normally.
+    let listen_rc = unsafe { libc::listen(foreign_fd.as_raw_fd(), 4) };
+    assert_eq!(
+        listen_rc,
+        0,
+        "#111: external socket FD could no longer listen(): {}",
+        io::Error::last_os_error()
+    );
+}
+
+#[test]
+fn audit_111_sigkilled_stay_replaced_socket_preserved_and_own_stale_recovered() {
+    use std::os::unix::fs::MetadataExt;
+
+    let rt = TestRuntimeDir::new("111r");
+
+    // Part A: Real stay session SIGKILLed, then its .sock is replaced with a foreign 0600 socket.
+    // Neither `stay new` (with stale .lock present) nor `stay list` may delete the foreign socket!
+    for (name, use_list_first) in [("rep_new", false), ("rep_lst", true)] {
+        let st = spawn_daemon_direct(rt.path(), name, 80, 24, &["/bin/sh", "-c", "sleep 15"]);
+        let (sock_path, lock_path) = runtime::session_paths(rt.path(), name).unwrap();
+
+        // Confirm lock metadata persists the bound socket inode.
+        let lock_meta = runtime::read_lock_metadata(rt.path(), name).unwrap().unwrap();
+        let stay_sock_meta = fs::symlink_metadata(&sock_path).unwrap();
+        assert_eq!(lock_meta.sock_dev, Some(stay_sock_meta.dev()));
+        assert_eq!(lock_meta.sock_ino, Some(stay_sock_meta.ino()));
+
+        // SIGKILL the daemon and its child process group (leaving stale stay .lock + .sock).
+        unsafe {
+            libc::kill(-(lock_meta.child_pgid as i32), libc::SIGKILL);
+            libc::kill(st.daemon_pid as i32, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if unsafe { libc::kill(st.daemon_pid as i32, 0) } == -1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Move away stay's stale socket and place a foreign 0600 non-listening socket at sock_path.
+        let moved = rt.path().join(format!("{name}.moved.sock"));
+        fs::rename(&sock_path, &moved).unwrap();
+        let _foreign_fd = bind_nonlistening_unix_socket(&sock_path);
+        let foreign_meta = fs::symlink_metadata(&sock_path).unwrap();
+
+        if use_list_first {
+            let list_out = Command::new(stay_bin())
+                .args(["--runtime-dir", rt.as_str(), "list"])
+                .output()
+                .unwrap();
+            assert!(list_out.status.success());
+            assert!(
+                !lock_path.exists(),
+                "stale stay .lock should be cleaned by stay list"
+            );
+            let after = fs::symlink_metadata(&sock_path).unwrap();
+            assert_eq!(
+                (after.dev(), after.ino()),
+                (foreign_meta.dev(), foreign_meta.ino()),
+                "#111: stay list deleted replaced foreign socket!"
+            );
+        } else {
+            let new_out = Command::new(stay_bin())
+                .args(["--runtime-dir", rt.as_str(), "new", name, "--", "/bin/true"])
+                .output()
+                .unwrap();
+            assert!(
+                !new_out.status.success(),
+                "#111: stay new must reject replaced foreign socket!"
+            );
+            assert!(
+                !lock_path.exists(),
+                "stale stay .lock should be cleaned on failure"
+            );
+            let after = fs::symlink_metadata(&sock_path).unwrap();
+            assert_eq!(
+                (after.dev(), after.ino()),
+                (foreign_meta.dev(), foreign_meta.ino()),
+                "#111: stay new deleted replaced foreign socket!"
+            );
+        }
+        let _ = fs::remove_file(&moved);
+    }
+
+    // Part B: Normal stale stay session (SIGKILLed, unreplaced) MUST still recover seamlessly
+    // via both `stay list` and `stay new <same-name>`!
+    let st1 = spawn_daemon_direct(rt.path(), "ok_list", 80, 24, &["/bin/sh", "-c", "sleep 15"]);
+    let (sock1, lock1) = runtime::session_paths(rt.path(), "ok_list").unwrap();
+    let lm1 = runtime::read_lock_metadata(rt.path(), "ok_list").unwrap().unwrap();
+    unsafe {
+        libc::kill(-(lm1.child_pgid as i32), libc::SIGKILL);
+        libc::kill(st1.daemon_pid as i32, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if unsafe { libc::kill(st1.daemon_pid as i32, 0) } == -1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(sock1.exists() && lock1.exists());
+    let list_out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    assert!(!sock1.exists(), "stay's own stale socket must be cleaned by stay list");
+    assert!(!lock1.exists(), "stay's own stale lock must be cleaned by stay list");
+
+    let st2 = spawn_daemon_direct(rt.path(), "ok_new", 80, 24, &["/bin/sh", "-c", "sleep 15"]);
+    let lm2 = runtime::read_lock_metadata(rt.path(), "ok_new").unwrap().unwrap();
+    unsafe {
+        libc::kill(-(lm2.child_pgid as i32), libc::SIGKILL);
+        libc::kill(st2.daemon_pid as i32, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if unsafe { libc::kill(st2.daemon_pid as i32, 0) } == -1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let new_out = Command::new(stay_bin())
+        .args([
+            "--runtime-dir",
+            rt.as_str(),
+            "new",
+            "ok_new",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo RECOVERED_111",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "stay new must recover own stale session; stderr={}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&new_out.stdout).contains("RECOVERED_111"),
+        "stdout={:?}",
+        String::from_utf8_lossy(&new_out.stdout)
+    );
+}
