@@ -136,6 +136,7 @@ pub struct SessionLock {
     sock_path: PathBuf,
     dev: u64,
     ino: u64,
+    sock_inode: Option<(u64, u64)>,
 }
 
 impl SessionLock {
@@ -174,10 +175,15 @@ impl SessionLock {
     }
 
     /// Cleanly unlink `<name>.sock` and `<name>.lock` while still holding the lock,
-    /// verifying inode identity first to eliminate any `flock`/`unlink` ABA race.
+    /// strictly verifying file type (`S_ISSOCK`/`S_ISREG`) and `(st_dev, st_ino)` identity
+    /// so replaced files at either path are never deleted (`#71`).
     pub fn cleanup_files(self) {
-        let _ = remove_if_exists(&self.sock_path);
-        if path_matches_inode(&self.lock_path, self.dev, self.ino) {
+        if let Some((sdev, sino)) = self.sock_inode {
+            if path_matches_socket_inode(&self.sock_path, sdev, sino) {
+                let _ = remove_if_exists(&self.sock_path);
+            }
+        }
+        if path_matches_regular_inode(&self.lock_path, self.dev, self.ino) {
             let _ = remove_if_exists(&self.lock_path);
         }
         drop(self.file);
@@ -631,39 +637,66 @@ pub fn connect_unix_with_timeout(
 }
 
 /// Acquire the exclusive lifetime `flock` on `<name>.lock`.
-/// Refuses to overwrite foreign non-`stay` files; retries cleanly on concurrent unlink.
+/// Uses `create_new(true)` first so pre-existing empty or foreign `.lock` files are NEVER
+/// overwritten or adopted (`#70`, `#92`). Existing `.lock` files are only adopted when they
+/// are owned regular files carrying valid `stay-session-lock-v1` magic matching `name`.
 pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, RuntimeError> {
     ensure_runtime_dir(dir)?;
     let (sock_path, lock_path) = session_paths(dir, name)?;
     let expected_uid = geteuid().as_raw();
 
     for _ in 0..8 {
-        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(RuntimeError::ForeignLockFile {
-                    path: lock_path,
-                    reason: "existing lock path is not a regular file".to_string(),
-                });
-            }
-            if meta.uid() != expected_uid {
-                return Err(RuntimeError::ForeignLockFile {
-                    path: lock_path,
-                    reason: format!("owned by uid {}, expected uid {}", meta.uid(), expected_uid),
-                });
-            }
-        }
-
-        let mut file = OpenOptions::new()
-            .create(true)
+        let (mut file, newly_created) = match OpenOptions::new()
+            .create_new(true)
             .read(true)
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
-            .map_err(|source| RuntimeError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(RuntimeError::ForeignLockFile {
+                            path: lock_path,
+                            reason: "existing lock path is not a regular file".to_string(),
+                        });
+                    }
+                    if meta.uid() != expected_uid {
+                        return Err(RuntimeError::ForeignLockFile {
+                            path: lock_path,
+                            reason: format!(
+                                "owned by uid {}, expected uid {}",
+                                meta.uid(),
+                                expected_uid
+                            ),
+                        });
+                    }
+                }
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&lock_path)
+                {
+                    Ok(f) => (f, false),
+                    Err(e2) if e2.kind() == io::ErrorKind::NotFound => continue,
+                    Err(source) => {
+                        return Err(RuntimeError::Io {
+                            path: lock_path.clone(),
+                            source,
+                        });
+                    }
+                }
+            }
+            Err(source) => {
+                return Err(RuntimeError::Io {
+                    path: lock_path.clone(),
+                    source,
+                });
+            }
+        };
 
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
@@ -692,24 +725,28 @@ pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, Runti
             });
         }
 
-        // Verify the lock file path still points to this exact inode (ABA protection).
-        if !path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
+        // Verify the lock file path still points to this exact regular-file inode (ABA protection).
+        if !path_matches_regular_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
             continue;
         }
 
-        // If the lock file already had content, verify it belongs to `stay` before overwriting.
-        let mut existing = String::new();
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_to_string(&mut existing))
-            .map_err(|source| RuntimeError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-        if !existing.is_empty() && !LockMetadata::is_stay_lock_content(&existing, name) {
-            return Err(RuntimeError::ForeignLockFile {
-                path: lock_path,
-                reason: "existing .lock file does not carry stay-session-lock-v1 magic".to_string(),
-            });
+        // If the file already existed BEFORE our open, strictly require valid `stay-session-lock-v1`
+        // magic matching `name` — empty (0-byte) or foreign files are explicitly rejected (`#92`).
+        if !newly_created {
+            let mut existing = String::new();
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_to_string(&mut existing))
+                .map_err(|source| RuntimeError::Io {
+                    path: lock_path.clone(),
+                    source,
+                })?;
+            if !LockMetadata::is_stay_lock_content(&existing, name) {
+                return Err(RuntimeError::ForeignLockFile {
+                    path: lock_path,
+                    reason: "existing .lock file is empty or does not carry valid stay-session-lock-v1 magic"
+                        .to_string(),
+                });
+            }
         }
 
         let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
@@ -720,6 +757,7 @@ pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, Runti
             sock_path,
             dev: fd_meta.dev(),
             ino: fd_meta.ino(),
+            sock_inode: None,
         };
         lock.write_initial_header()?;
         return Ok(lock);
@@ -734,38 +772,44 @@ pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, Runti
     })
 }
 
-/// Bind `<name>.sock` with `0600` permissions. Caller MUST already hold `SessionLock`.
-pub fn bind_session_socket(lock: &SessionLock) -> Result<UnixListener, RuntimeError> {
-    let sock_path = lock.sock_path();
-    // If an existing entry is present, ensure it is not a foreign regular file or symlink.
-    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+/// Bind `<name>.sock` with `0600` permissions and record its `(st_dev, st_ino)` on `lock` (`#71`).
+/// Caller MUST already hold `SessionLock`.
+pub fn bind_session_socket(lock: &mut SessionLock) -> Result<UnixListener, RuntimeError> {
+    let sock_path = lock.sock_path().to_path_buf();
+    if let Ok(meta) = fs::symlink_metadata(&sock_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
             return Err(RuntimeError::InsecureSocket {
-                path: sock_path.to_path_buf(),
+                path: sock_path,
                 reason: "refusing to overwrite non-socket or symlink at socket path".to_string(),
             });
         }
-        remove_if_exists(sock_path).map_err(|source| RuntimeError::Io {
-            path: sock_path.to_path_buf(),
+        remove_if_exists(&sock_path).map_err(|source| RuntimeError::Io {
+            path: sock_path.clone(),
             source,
         })?;
     }
 
-    let listener = UnixListener::bind(sock_path).map_err(|source| RuntimeError::Io {
-        path: sock_path.to_path_buf(),
+    let listener = UnixListener::bind(&sock_path).map_err(|source| RuntimeError::Io {
+        path: sock_path.clone(),
         source,
     })?;
     ensure_cloexec(listener.as_raw_fd()).map_err(|source| RuntimeError::Io {
-        path: sock_path.to_path_buf(),
+        path: sock_path.clone(),
         source,
     })?;
 
-    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
         RuntimeError::Io {
-            path: sock_path.to_path_buf(),
+            path: sock_path.clone(),
             source,
         }
     })?;
+
+    let bound_meta = fs::symlink_metadata(&sock_path).map_err(|source| RuntimeError::Io {
+        path: sock_path.clone(),
+        source,
+    })?;
+    lock.sock_inode = Some((bound_meta.dev(), bound_meta.ino()));
 
     Ok(listener)
 }
@@ -874,11 +918,12 @@ pub fn probe_session_with_timeout(
                     path: lock_path.clone(),
                     source,
                 })?;
-                if !path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
+                if !path_matches_regular_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
                     return Ok(ProbeStatus::StartingOrBusy);
                 }
 
-                // Read lock content and verify magic before EVER deleting `.lock`!
+                // Read lock content and strictly require `stay-session-lock-v1` magic matching `name`
+                // before EVER deleting `.lock` or `.sock` — zero exemption for empty files (`#70`).
                 let mut content = String::new();
                 lock_file
                     .read_to_string(&mut content)
@@ -887,20 +932,18 @@ pub fn probe_session_with_timeout(
                         source,
                     })?;
 
-                let is_verified_stay_lock = LockMetadata::is_stay_lock_content(&content, name)
-                    || (content.is_empty() && sock_meta.is_some());
-
-                if !is_verified_stay_lock {
-                    // Unrelated user file (e.g. `sample.lock` with arbitrary text): NEVER delete!
+                if !LockMetadata::is_stay_lock_content(&content, name) {
                     return Ok(ProbeStatus::NotFound);
                 }
 
                 // Re-check connect once while holding the lock.
-                if sock_meta.is_some() {
+                if let Some(sm) = sock_meta {
                     if let Ok(stream) = connect_unix_with_timeout(&sock_path, connect_timeout) {
                         return Ok(ProbeStatus::Alive(stream));
                     }
-                    let _ = remove_if_exists(&sock_path);
+                    if path_matches_socket_inode(&sock_path, sm.dev(), sm.ino()) {
+                        let _ = remove_if_exists(&sock_path);
+                    }
                 }
                 let _ = remove_if_exists(&lock_path);
                 drop(lock_file);
@@ -913,37 +956,9 @@ pub fn probe_session_with_timeout(
             }),
         }
     } else {
-        // Stale validated `.sock` with no `.lock` file: take a temporary exclusive lock to clean safely.
-        let lock_file = match OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&lock_path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Ok(ProbeStatus::StartingOrBusy);
-            }
-            Err(source) => {
-                return Err(RuntimeError::Io {
-                    path: lock_path,
-                    source,
-                });
-            }
-        };
-        if flock(&lock_file, FlockOperation::NonBlockingLockExclusive).is_err() {
-            return Ok(ProbeStatus::StartingOrBusy);
-        }
-        if let Ok(stream) = connect_unix_with_timeout(&sock_path, connect_timeout) {
-            let _ = remove_if_exists(&lock_path);
-            return Ok(ProbeStatus::Alive(stream));
-        }
-        let _ = remove_if_exists(&sock_path);
-        let _ = remove_if_exists(&lock_path);
-        drop(lock_file);
-        Ok(ProbeStatus::CleanedStale)
+        // Standalone `.sock` without a `stay-session-lock-v1` `.lock` file: provenance is
+        // unverified, so never delete unknown sockets (`#70`).
+        Ok(ProbeStatus::NotFound)
     }
 }
 
@@ -1005,9 +1020,26 @@ pub fn list_session_names(dir: &Path) -> Result<Vec<String>, RuntimeError> {
     Ok(names.into_iter().collect())
 }
 
-fn path_matches_inode(path: &Path, dev: u64, ino: u64) -> bool {
+fn path_matches_regular_inode(path: &Path, dev: u64, ino: u64) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.dev() == dev && meta.ino() == ino,
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.dev() == dev
+                && meta.ino() == ino
+        }
+        Err(_) => false,
+    }
+}
+
+fn path_matches_socket_inode(path: &Path, dev: u64, ino: u64) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_socket()
+                && meta.dev() == dev
+                && meta.ino() == ino
+        }
         Err(_) => false,
     }
 }
@@ -1226,7 +1258,7 @@ mod tests {
         ));
         assert!(lock.lock_path().exists());
 
-        let listener = bind_session_socket(&lock).unwrap();
+        let listener = bind_session_socket(&mut lock).unwrap();
         let sock_mode = fs::metadata(lock.sock_path()).unwrap().mode() & 0o7777;
         assert_eq!(sock_mode, 0o600);
         assert!(matches!(

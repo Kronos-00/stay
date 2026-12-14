@@ -5,6 +5,9 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
 
 use stay_vt::DetachCleanupState;
 use thiserror::Error;
@@ -873,6 +876,119 @@ pub enum ProtoOrOverflow {
     Proto(#[from] ProtoError),
     #[error(transparent)]
     Overflow(#[from] QueueOverflow),
+}
+
+/// Send one frame on a UnixStream bounded by an absolute wall-clock `deadline` (`#74`).
+/// Uses non-blocking I/O + `poll(POLLOUT)` so slow peers cannot reset the timer per byte.
+pub fn send_frame_with_deadline(
+    stream: &mut UnixStream,
+    frame: &Frame,
+    deadline: Instant,
+) -> Result<(), ProtoError> {
+    let encoded = frame.encode()?;
+    stream.set_nonblocking(true)?;
+    let fd = stream.as_raw_fd();
+    let mut written = 0usize;
+
+    while written < encoded.len() {
+        match stream.write(&encoded[written..]) {
+            Ok(0) => {
+                return Err(ProtoError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "socket closed during frame write",
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_until(fd, libc::POLLOUT, deadline)?;
+            }
+            Err(e) => return Err(ProtoError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Receive one complete frame on a UnixStream bounded by an absolute wall-clock `deadline` (`#74`).
+/// Uses non-blocking I/O + `poll(POLLIN)` so trickle responses (e.g. 1 byte / 180ms) still expire
+/// strictly at `deadline`.
+pub fn recv_frame_with_deadline(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<Frame, ProtoError> {
+    stream.set_nonblocking(true)?;
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    read_exact_with_deadline(stream, &mut hdr, deadline)?;
+    let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let tag = hdr[4];
+    if payload_len > MAX_FRAME_LEN {
+        return Err(ProtoError::FrameTooLarge {
+            len: payload_len,
+            max: MAX_FRAME_LEN,
+        });
+    }
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        read_exact_with_deadline(stream, &mut payload, deadline)?;
+    }
+    Frame::decode(tag, &payload)
+}
+
+fn read_exact_with_deadline(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), ProtoError> {
+    let fd = stream.as_raw_fd();
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match stream.read(&mut buf[read_total..]) {
+            Ok(0) => return Err(ProtoError::UnexpectedEof),
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_until(fd, libc::POLLIN, deadline)?;
+            }
+            Err(e) => return Err(ProtoError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn poll_fd_until(fd: libc::c_int, events: libc::c_short, deadline: Instant) -> Result<(), ProtoError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ProtoError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "deadline exceeded",
+            )));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc == 0 {
+            return Err(ProtoError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "deadline exceeded",
+            )));
+        }
+        if rc == -1 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ProtoError::Io(err));
+        }
+        return Ok(());
+    }
 }
 
 /// Blocking helper for short control connections (respects socket timeouts).

@@ -957,3 +957,247 @@ fn audit_35_oversized_dimensions_rejected_preserving_existing_session() {
     assert!(st.attached, "valid client should still be attached");
     assert_eq!((st.cols, st.rows), (80, 24));
 }
+
+#[test]
+fn audit_70_and_92_empty_lock_and_foreign_socket_never_deleted_or_adopted() {
+    let rt = TestRuntimeDir::new("7092");
+
+    // #70: Empty 0-byte `sample.lock` + closed 0600 non-stay `sample.sock` -> `stay list` MUST keep BOTH!
+    let sample_lock = rt.path().join("sample.lock");
+    let sample_sock = rt.path().join("sample.sock");
+    fs::write(&sample_lock, b"").unwrap();
+    {
+        let l = std::os::unix::net::UnixListener::bind(&sample_sock).unwrap();
+        fs::set_permissions(&sample_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(l);
+    }
+
+    let list_out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    assert!(
+        sample_lock.exists(),
+        "#70: empty sample.lock must NOT be deleted by stay list"
+    );
+    assert!(
+        sample_sock.exists(),
+        "#70: foreign sample.sock must NOT be deleted by stay list"
+    );
+
+    // #92: Pre-existing empty 0-byte `pre.lock` -> `stay new pre -- /bin/true` MUST refuse and preserve it!
+    let pre_lock = rt.path().join("pre.lock");
+    fs::write(&pre_lock, b"").unwrap();
+
+    let new_out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "new", "pre", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(
+        !new_out.status.success(),
+        "#92: stay new must fail when pre-existing empty .lock exists"
+    );
+    assert!(
+        pre_lock.exists(),
+        "#92: pre-existing empty pre.lock must NOT be deleted!"
+    );
+    assert!(
+        fs::read(&pre_lock).unwrap().is_empty(),
+        "#92: pre-existing empty pre.lock must NOT be overwritten!"
+    );
+}
+
+#[test]
+fn audit_71_cleanup_files_never_deletes_replaced_regular_file_at_sock_path() {
+    let rt = TestRuntimeDir::new("71");
+    let st = spawn_daemon_direct(rt.path(), "repl", 80, 24, &["/bin/cat"]);
+
+    let sock_path = runtime::session_paths(rt.path(), "repl").unwrap().0;
+    let moved_sock = rt.path().join("repl.moved.sock");
+    fs::rename(&sock_path, &moved_sock).unwrap();
+    fs::write(&sock_path, b"KEEP").unwrap();
+
+    // Connect to the daemon via the moved socket path and kill it cleanly so daemon runs cleanup_files().
+    let mut s = runtime::connect_unix_with_timeout(&moved_sock, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    proto::send_frame_blocking(
+        &mut s,
+        &Frame::KillReq {
+            version: PROTOCOL_VERSION,
+            force: true,
+        },
+    )
+    .unwrap();
+    let _ = proto::recv_frame_blocking(&mut s);
+
+    // Wait for daemon process to exit completely.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if unsafe { libc::kill(st.daemon_pid as i32, 0) } == -1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(
+        sock_path.exists(),
+        "#71: daemon cleanup_files deleted replaced regular file at repl.sock!"
+    );
+    assert_eq!(fs::read(&sock_path).unwrap(), b"KEEP");
+    let _ = fs::remove_file(&moved_sock);
+}
+
+#[test]
+fn audit_72_safe_validate_readiness_pipe_accepts_owned_fd_only() {
+    let rt = TestRuntimeDir::new("72");
+
+    // Valid writable pipe OwnedFd succeeds and arms FD_CLOEXEC.
+    let (r_fd, w_fd) = rustix::pipe::pipe().unwrap();
+    let validated = daemon::validate_readiness_pipe(w_fd).unwrap();
+    let flags = unsafe { libc::fcntl(validated.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+
+    // Read-only pipe end fails validation.
+    assert!(matches!(
+        daemon::validate_readiness_pipe(r_fd),
+        Err(daemon::DaemonError::InvalidReadinessFd { .. })
+    ));
+
+    // Regular file OwnedFd fails validation.
+    let reg = fs::File::create(rt.path().join("regfile")).unwrap();
+    let reg_owned: std::os::fd::OwnedFd = reg.into();
+    assert!(matches!(
+        daemon::validate_readiness_pipe(reg_owned),
+        Err(daemon::DaemonError::InvalidReadinessFd { .. })
+    ));
+}
+
+#[test]
+fn audit_74_stay_list_enforces_strict_500ms_deadline_against_trickle_peer() {
+    let rt = TestRuntimeDir::new("74");
+    spawn_daemon_direct(rt.path(), "ok_sess", 80, 24, &["/bin/sh", "-c", "sleep 20"]);
+
+    // Malicious 0600 listener trickling 1 byte of Frame::Error("abc") every 180ms (~1.4s total!).
+    let trickle_sock = rt.path().join("aa_trickle.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&trickle_sock).unwrap();
+    fs::set_permissions(&trickle_sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 64];
+            let _ = stream.read(&mut req_buf);
+            let wire = Frame::Error("abc".to_string()).encode().unwrap();
+            for &b in &wire {
+                std::thread::sleep(Duration::from_millis(180));
+                if stream.write_all(&[b]).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let t0 = Instant::now();
+    let out = Command::new(stay_bin())
+        .args(["--runtime-dir", rt.as_str(), "list"])
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ok_sess"), "healthy session missing: {stdout}");
+    assert!(stdout.contains("aa_trickle"), "trickle row missing: {stdout}");
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "#74: stay list exceeded 500ms per-session total deadline against 180ms trickle peer: {elapsed:?}"
+    );
+
+    let _ = server_thread.join();
+}
+
+fn read_proc_cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after_comm = stat.rsplit_once(')').unwrap().1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // fields[11] = utime, fields[12] = stime (0-indexed after ')')
+    let utime: u64 = fields[11].parse().unwrap();
+    let stime: u64 = fields[12].parse().unwrap();
+    utime + stime
+}
+
+#[test]
+fn audit_75_sigwinch_while_stdout_blocked_does_not_busy_spin_cpu() {
+    let rt = TestRuntimeDir::new("75");
+
+    let script = "yes XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    let (mut client, mut master, _outer) = spawn_stay_pty(
+        80,
+        24,
+        &["--runtime-dir", rt.as_str(), "spin", "--", "/bin/sh", "-c", script],
+        &[],
+    );
+    let client_pid = client.id();
+
+    read_pty_until(&mut master, b"XXXX", Duration::from_secs(3));
+    // Stop reading outer PTY so outer stdout blocks completely.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Send SIGWINCH while stdout is blocked -> MUST NOT trigger busy-spin!
+    unsafe {
+        libc::kill(client_pid as i32, libc::SIGWINCH);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let ticks_before = read_proc_cpu_ticks(client_pid);
+    std::thread::sleep(Duration::from_millis(450));
+    let ticks_after = read_proc_cpu_ticks(client_pid);
+    let delta_ticks = ticks_after.saturating_sub(ticks_before);
+
+    // Cleanly terminate client with SIGTERM.
+    unsafe {
+        libc::kill(client_pid as i32, libc::SIGTERM);
+    }
+    let st = client.wait().unwrap();
+    assert_eq!(st.code(), Some(128 + libc::SIGTERM));
+
+    // At 100 Hz (USER_HZ), 450ms of 100% spin would be ~45 ticks; idle poll is 0-3 ticks.
+    assert!(
+        delta_ticks < 15,
+        "#75: SIGWINCH while stdout blocked caused CPU busy-spin ({delta_ticks} ticks in 450ms)"
+    );
+}
+
+#[test]
+fn audit_76_outer_stdout_hard_error_enospc_reports_error_and_nonzero_exit() {
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let rt = TestRuntimeDir::new("76");
+    let dev_full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+
+    let out = Command::new(stay_bin())
+        .args([
+            "--runtime-dir",
+            rt.as_str(),
+            "wfull",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo KEEP_OUTPUT; sleep 0.1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(dev_full))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "#76: stay must exit non-zero on /dev/full ENOSPC stdout write error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("outer stdout write failed") || stderr.contains("No space left"),
+        "#76: expected explicit stdout write error on stderr, got: {stderr:?}"
+    );
+}

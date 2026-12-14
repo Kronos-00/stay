@@ -33,7 +33,8 @@ use crate::runtime::{self, ProbeStatus, RuntimeError};
 
 const KEY_SOCK: usize = 1;
 const KEY_STDIN: usize = 2;
-const KEY_SIG: usize = 3;
+const KEY_TERM_SIG: usize = 3;
+const KEY_WINCH_SIG: usize = 4;
 
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -586,24 +587,15 @@ fn query_status_with_deadline(
     stream: &mut UnixStream,
     deadline: Instant,
 ) -> Result<SessionStatus, ClientError> {
-    let rem_write = deadline.saturating_duration_since(Instant::now());
-    if rem_write.is_zero() {
-        return Err(ClientError::Message("timed out".to_string()));
-    }
-    let _ = stream.set_write_timeout(Some(rem_write));
-    proto::send_frame_blocking(
+    proto::send_frame_with_deadline(
         stream,
         &Frame::StatusReq {
             version: PROTOCOL_VERSION,
         },
+        deadline,
     )?;
 
-    let rem_read = deadline.saturating_duration_since(Instant::now());
-    if rem_read.is_zero() {
-        return Err(ClientError::Message("timed out".to_string()));
-    }
-    let _ = stream.set_read_timeout(Some(rem_read));
-    match proto::recv_frame_blocking(stream)? {
+    match proto::recv_frame_with_deadline(stream, deadline)? {
         Frame::StatusResp(st) => Ok(st),
         Frame::Error(msg) => Err(ClientError::Message(msg)),
         other => Err(ClientError::Message(format!(
@@ -620,19 +612,25 @@ fn current_stdio_winsize() -> (u16, u16, u16, u16) {
         .unwrap_or((pty::DEFAULT_COLS, pty::DEFAULT_ROWS, 0, 0))
 }
 
+enum StdoutWriteError {
+    Signal(i32),
+    Io(io::Error),
+}
+
 /// Write bytes to outer `stdout_fd` in `<= 4096`-byte chunks while concurrently monitoring
-/// `sig_read_fd` and `term_sig` via `poll()` (`#14`), so a stalled outer terminal can NEVER
-/// prevent `SIGTERM`/`SIGINT`/`SIGHUP` from immediately restoring `termios` and exiting.
+/// the dedicated termination pipe `term_sig_read_fd` (`#14`, `#75`, `#76`).
+/// - `SIGWINCH` uses a separate pipe so it never wakes or busy-spins this loop (`#75`).
+/// - Hard write errors (such as `ENOSPC`, `EPIPE`, `EIO`, `EBADF`) are surfaced explicitly (`#76`).
 fn write_stdout_interruptible(
     stdout_fd: RawFd,
     mut data: &[u8],
-    sig_read_fd: RawFd,
+    term_sig_read_fd: RawFd,
     term_sig: &AtomicI32,
-) -> Result<(), i32> {
+) -> Result<(), StdoutWriteError> {
     while !data.is_empty() {
         let sig = term_sig.load(Ordering::SeqCst);
         if sig != 0 {
-            return Err(sig);
+            return Err(StdoutWriteError::Signal(sig));
         }
 
         let mut pfds = [
@@ -642,7 +640,7 @@ fn write_stdout_interruptible(
                 revents: 0,
             },
             libc::pollfd {
-                fd: sig_read_fd,
+                fd: term_sig_read_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -654,17 +652,16 @@ fn write_stdout_interruptible(
             if err.kind() == io::ErrorKind::Interrupted {
                 let s = term_sig.load(Ordering::SeqCst);
                 if s != 0 {
-                    return Err(s);
+                    return Err(StdoutWriteError::Signal(s));
                 }
                 continue;
             }
-            return Ok(());
+            return Err(StdoutWriteError::Io(err));
         }
 
-        // Check signal readiness FIRST so termination preempts stalled stdout immediately.
         let sig_now = term_sig.load(Ordering::SeqCst);
         if sig_now != 0 {
-            return Err(sig_now);
+            return Err(StdoutWriteError::Signal(sig_now));
         }
 
         if prc == 0 {
@@ -672,8 +669,21 @@ fn write_stdout_interruptible(
         }
 
         if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            return Ok(());
+            // Attempt one write to obtain the exact kernel errno (e.g. EPIPE/ENOSPC/EBADF).
+            let chunk = &data[..data.len().min(4096)];
+            let rc = unsafe { libc::write(stdout_fd, chunk.as_ptr().cast(), chunk.len()) };
+            if rc > 0 {
+                data = &data[rc as usize..];
+                continue;
+            }
+            let err = if rc == -1 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::new(io::ErrorKind::BrokenPipe, "outer stdout closed")
+            };
+            return Err(StdoutWriteError::Io(err));
         }
+
         if (pfds[0].revents & libc::POLLOUT) != 0 {
             let chunk = &data[..data.len().min(4096)];
             let rc = unsafe { libc::write(stdout_fd, chunk.as_ptr().cast(), chunk.len()) };
@@ -684,9 +694,12 @@ fn write_stdout_interruptible(
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Ok(());
+                return Err(StdoutWriteError::Io(err));
             } else {
-                return Ok(());
+                return Err(StdoutWriteError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "outer stdout write returned 0 bytes",
+                )));
             }
         }
     }
@@ -700,12 +713,14 @@ enum LoopExit {
         signal: Option<i32>,
     },
     Signal(i32),
+    StdoutError(io::Error),
     ServerError(String),
     Disconnected,
 }
 
 /// Interactive terminal attach loop.
 /// - Registers signal handlers BEFORE entering raw mode (`#14`).
+/// - Uses two separate self-pipes for termination vs `SIGWINCH` (`#75`).
 /// - Holds dup'd `OwnedFd` in `TerminalGuard` (`#34`).
 /// - Applies stdin backpressure when outbound socket queue is full (`#12`).
 /// - Never sets `O_NONBLOCK` on inherited stdin/stdout FDs.
@@ -724,12 +739,18 @@ pub fn attach_session(
         .or_else(|| pty::get_terminal_winsize(stdout_borrowed))
         .unwrap_or((pty::DEFAULT_COLS, pty::DEFAULT_ROWS, 0, 0));
 
-    // `#14`: Register signal self-pipe & flags BEFORE entering raw mode to close the startup race!
-    let (mut sig_read, sig_write) = UnixStream::pair()?;
-    let _ = runtime::ensure_cloexec(sig_read.as_raw_fd());
-    let _ = runtime::ensure_cloexec(sig_write.as_raw_fd());
-    sig_read.set_nonblocking(true)?;
-    sig_write.set_nonblocking(true)?;
+    // `#14` + `#75`: Register separate termination and SIGWINCH self-pipes BEFORE entering raw mode!
+    let (mut term_sig_read, term_sig_write) = UnixStream::pair()?;
+    let _ = runtime::ensure_cloexec(term_sig_read.as_raw_fd());
+    let _ = runtime::ensure_cloexec(term_sig_write.as_raw_fd());
+    term_sig_read.set_nonblocking(true)?;
+    term_sig_write.set_nonblocking(true)?;
+
+    let (mut winch_sig_read, winch_sig_write) = UnixStream::pair()?;
+    let _ = runtime::ensure_cloexec(winch_sig_read.as_raw_fd());
+    let _ = runtime::ensure_cloexec(winch_sig_write.as_raw_fd());
+    winch_sig_read.set_nonblocking(true)?;
+    winch_sig_write.set_nonblocking(true)?;
 
     let winch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let term_sig = Arc::new(AtomicI32::new(0));
@@ -756,13 +777,12 @@ pub fn attach_session(
         })?
     };
 
-    let pipe_winch_id =
-        signal_hook::low_level::pipe::register(libc::SIGWINCH, sig_write.try_clone()?)?;
+    let pipe_winch_id = signal_hook::low_level::pipe::register(libc::SIGWINCH, winch_sig_write)?;
     let pipe_term_id =
-        signal_hook::low_level::pipe::register(libc::SIGTERM, sig_write.try_clone()?)?;
+        signal_hook::low_level::pipe::register(libc::SIGTERM, term_sig_write.try_clone()?)?;
     let pipe_int_id =
-        signal_hook::low_level::pipe::register(libc::SIGINT, sig_write.try_clone()?)?;
-    let pipe_hup_id = signal_hook::low_level::pipe::register(libc::SIGHUP, sig_write)?;
+        signal_hook::low_level::pipe::register(libc::SIGINT, term_sig_write.try_clone()?)?;
+    let pipe_hup_id = signal_hook::low_level::pipe::register(libc::SIGHUP, term_sig_write)?;
 
     let unregister_signals = || {
         signal_hook::low_level::unregister(pipe_winch_id);
@@ -775,7 +795,6 @@ pub fn attach_session(
         signal_hook::low_level::unregister(sig_hup_hook);
     };
 
-    // If terminated before entering raw mode, exit immediately without touching termios.
     let early_sig = term_sig.load(Ordering::SeqCst);
     if early_sig != 0 {
         unregister_signals();
@@ -823,7 +842,8 @@ pub fn attach_session(
             &stream,
             Event::new(KEY_SOCK, true, !write_queue.is_empty()),
         )?;
-        poller.add(&sig_read, Event::readable(KEY_SIG))?;
+        poller.add(&term_sig_read, Event::readable(KEY_TERM_SIG))?;
+        poller.add(&winch_sig_read, Event::readable(KEY_WINCH_SIG))?;
         if poller.add(&stdin_borrowed, Event::readable(KEY_STDIN)).is_err() {
             stdin_registered = false;
         }
@@ -835,7 +855,7 @@ pub fn attach_session(
     let mut events = Events::new();
     let mut detach_sent = false;
     let mut detach_deadline: Option<Instant> = None;
-    let sig_read_raw = sig_read.as_raw_fd();
+    let term_sig_read_raw = term_sig_read.as_raw_fd();
 
     let exit_reason = loop {
         let pending_sig = term_sig.load(Ordering::SeqCst);
@@ -881,15 +901,16 @@ pub fn attach_session(
         let mut finished: Option<LoopExit> = None;
         let mut sock_rearm = false;
         let mut stdin_rearm = false;
-        let mut sig_rearm = false;
+        let mut term_sig_rearm = false;
+        let mut winch_sig_rearm = false;
 
         for ev in events.iter() {
             match ev.key {
-                KEY_SIG => {
-                    sig_rearm = true;
+                KEY_TERM_SIG => {
+                    term_sig_rearm = true;
                     let mut sbuf = [0u8; 128];
                     loop {
-                        match sig_read.read(&mut sbuf) {
+                        match term_sig_read.read(&mut sbuf) {
                             Ok(0) => break,
                             Ok(_) => {}
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -902,6 +923,19 @@ pub fn attach_session(
                     if sig != 0 {
                         finished = Some(LoopExit::Signal(sig));
                         break;
+                    }
+                }
+                KEY_WINCH_SIG => {
+                    winch_sig_rearm = true;
+                    let mut wbuf = [0u8; 128];
+                    loop {
+                        match winch_sig_read.read(&mut wbuf) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
                     }
 
                     if winch_flag.swap(false, Ordering::SeqCst) && !detach_sent {
@@ -931,8 +965,6 @@ pub fn attach_session(
                                 .unwrap_or(false);
                             let out = filter.feed(&buf[..rc as usize], kitty_active);
                             if !out.forward.is_empty() {
-                                // `#12`: Stdin is paused at 512 KiB (far below 4 MiB cap), so
-                                // this push always succeeds and never drops user paste bytes.
                                 if write_queue.push_frame(&Frame::Input(out.forward)).is_err() {
                                     finished = Some(LoopExit::Disconnected);
                                     break;
@@ -987,7 +1019,6 @@ pub fn attach_session(
                             finished = Some(LoopExit::Disconnected);
                             break;
                         }
-                        // `#12`: Resume stdin reads once outbound queue drains below low water!
                         if stdin_paused && write_queue.queued_bytes() <= CLIENT_OUT_LOW_WATER {
                             stdin_paused = false;
                             stdin_rearm = true;
@@ -1000,7 +1031,7 @@ pub fn attach_session(
                                     if let Some(ex) = apply_server_frame(
                                         frame,
                                         stdout_fd,
-                                        sig_read_raw,
+                                        term_sig_read_raw,
                                         &term_sig,
                                         &mut last_mode,
                                         &mut term_guard,
@@ -1024,7 +1055,7 @@ pub fn attach_session(
                                         if let Some(ex) = apply_server_frame(
                                             frame,
                                             stdout_fd,
-                                            sig_read_raw,
+                                            term_sig_read_raw,
                                             &term_sig,
                                             &mut last_mode,
                                             &mut term_guard,
@@ -1067,14 +1098,18 @@ pub fn attach_session(
         if stdin_rearm && stdin_registered && !stdin_paused {
             let _ = poller.modify(&stdin_borrowed, Event::readable(KEY_STDIN));
         }
-        if sig_rearm {
-            let _ = poller.modify(&sig_read, Event::readable(KEY_SIG));
+        if term_sig_rearm {
+            let _ = poller.modify(&term_sig_read, Event::readable(KEY_TERM_SIG));
+        }
+        if winch_sig_rearm {
+            let _ = poller.modify(&winch_sig_read, Event::readable(KEY_WINCH_SIG));
         }
     };
 
     // Unregister poll sources and signals BEFORE dropping handles.
     let _ = poller.delete(&stream);
-    let _ = poller.delete(&sig_read);
+    let _ = poller.delete(&term_sig_read);
+    let _ = poller.delete(&winch_sig_read);
     if stdin_registered {
         let _ = poller.delete(&stdin_borrowed);
     }
@@ -1109,6 +1144,9 @@ pub fn attach_session(
             Ok(code)
         }
         LoopExit::Signal(sig) => Ok(128 + sig),
+        LoopExit::StdoutError(err) => Err(ClientError::Message(format!(
+            "outer stdout write failed: {err}"
+        ))),
         LoopExit::ServerError(msg) => Err(ClientError::Message(msg)),
         LoopExit::Disconnected => {
             let _ = writeln!(io::stderr(), "\r\n[stay] connection to '{name}' closed");
@@ -1120,7 +1158,7 @@ pub fn attach_session(
 fn apply_server_frame(
     frame: Frame,
     stdout_fd: RawFd,
-    sig_read_fd: RawFd,
+    term_sig_read_fd: RawFd,
     term_sig: &AtomicI32,
     last_mode: &mut Option<DetachCleanupState>,
     term_guard: &mut Option<TerminalGuard>,
@@ -1128,10 +1166,13 @@ fn apply_server_frame(
     match frame {
         Frame::Snapshot(bytes) | Frame::Output(bytes) => {
             if !bytes.is_empty() {
-                if let Err(sig) =
-                    write_stdout_interruptible(stdout_fd, &bytes, sig_read_fd, term_sig)
+                if let Err(err) =
+                    write_stdout_interruptible(stdout_fd, &bytes, term_sig_read_fd, term_sig)
                 {
-                    return Some(LoopExit::Signal(sig));
+                    return Some(match err {
+                        StdoutWriteError::Signal(sig) => LoopExit::Signal(sig),
+                        StdoutWriteError::Io(io_err) => LoopExit::StdoutError(io_err),
+                    });
                 }
             }
             None

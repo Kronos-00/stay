@@ -82,9 +82,26 @@ pub enum DaemonError {
     Io(#[from] io::Error),
 }
 
-/// Validate a raw `--readiness-fd` passed to `stay __daemon` before wrapping it in `OwnedFd` (`#10`).
-/// Requires `fd >= 3`, open FD, `S_ISFIFO`, writable access mode, and immediately arms `FD_CLOEXEC`.
-pub fn validate_readiness_fd(fd: RawFd) -> Result<OwnedFd, DaemonError> {
+/// Validate an already-owned readiness pipe FD (`#72`): requires `fd >= 3`, open FD,
+/// `S_ISFIFO`, writable access mode, and arms `FD_CLOEXEC`.
+pub fn validate_readiness_pipe(fd: OwnedFd) -> Result<OwnedFd, DaemonError> {
+    validate_readiness_fd_properties(fd.as_raw_fd())?;
+    Ok(fd)
+}
+
+/// Take exclusive ownership of a readiness pipe FD inherited across `exec` by `stay __daemon`
+/// and validate its properties (`#10`, `#72`).
+///
+/// # Safety
+/// The caller MUST guarantee that `raw` is an exclusively owned file descriptor inherited by
+/// this process (e.g. via `stay __daemon --readiness-fd <n>`) and is NOT aliased by any other
+/// `OwnedFd`, `File`, or handle anywhere in this process.
+pub unsafe fn take_inherited_readiness_fd(raw: RawFd) -> Result<OwnedFd, DaemonError> {
+    validate_readiness_fd_properties(raw)?;
+    Ok(OwnedFd::from_raw_fd(raw))
+}
+
+fn validate_readiness_fd_properties(fd: RawFd) -> Result<(), DaemonError> {
     if fd < 3 {
         return Err(DaemonError::InvalidReadinessFd {
             fd,
@@ -136,8 +153,7 @@ pub fn validate_readiness_fd(fd: RawFd) -> Result<OwnedFd, DaemonError> {
         });
     }
 
-    // SAFETY: fd was validated as an open writable FIFO >= 3 and is exclusively owned by __daemon.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(())
 }
 
 /// Validate terminal dimensions against Architecture v3 upper bounds (`#35`).
@@ -543,7 +559,7 @@ fn run_daemon_inner(
         }
     };
 
-    let listener = match runtime::bind_session_socket(&lock) {
+    let listener = match runtime::bind_session_socket(&mut lock) {
         Ok(l) => l,
         Err(e) => {
             lock.cleanup_files();

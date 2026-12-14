@@ -2,7 +2,7 @@
 
 A lightweight, transparent Linux/WSL2 terminal session persistence CLI written in Rust.
 
-`stay` decouples the lifecycle of your shell or TUI process from your terminal window or SSH connection—giving you true process reconnection, bounded in-memory scrollback pushed directly into your outer terminal's native scrollback buffer, and lossless terminal state restoration—without turning your terminal into a multiplexer.
+`stay` decouples the lifecycle of your shell or TUI process from your terminal window or SSH connection—giving you true process reconnection, bounded in-memory scrollback pushed directly into your outer terminal's native scrollback buffer, and accurate terminal state restoration—without turning your terminal into a multiplexer.
 
 ## Design Principles
 
@@ -99,13 +99,13 @@ To prevent `systemd-logind` from destroying sockets in `/run/user/<uid>` when `L
 
 ## Architecture Overview
 
-- **`crates/stay-vt`**: Pure library crate wrapping `alacritty_terminal 0.26.0` (`default-features = false`) with a zero-extra-parser `vte::ansi::Handler` sidecar (`ShadowHandler`), lossless Primary + Alternate Screen double-buffer ANSI snapshot serializer, and outer-terminal detach cleanup generator.
+- **`crates/stay-vt`**: Pure library crate wrapping `alacritty_terminal 0.26.0` (`default-features = false`) with a `vte::ansi::Handler` sidecar (`ShadowHandler`), bounded trailing parser-state tracking (`64 KiB` cap for incomplete UTF-8/control sequences across reconnect), bounded `?2026` synchronized-output buffering (`1 MiB` cap), Primary + Alternate Screen ANSI snapshot serializer (bounded by configured scrollback and dimension/cell caps), and outer-terminal detach cleanup generator.
 - **`stay` binary crate**:
-  - `src/runtime.rs`: Persistent runtime directory resolution, strict `0700` dir / `0600` non-symlink `S_ISSOCK` validation, magic-verified (`stay-session-lock-v1`) `flock(LOCK_EX | LOCK_NB)` arbitration, non-blocking timed socket connect, and race-free stale cleanup.
-  - `src/proto.rs`: Length-prefixed binary IPC framing (`u32 LE len + u8 tag + payload`, 32 MiB single-frame cap, 256 KiB chunked snapshot streaming) with bounded 4 MiB slow-client backpressure isolation.
+  - `src/runtime.rs`: Persistent runtime directory resolution, strict `0700` dir / `0600` non-symlink `S_ISSOCK` validation, `stay-session-lock-v1` magic verification, `flock(LOCK_EX | LOCK_NB)` arbitration, `(st_dev, st_ino)` identity-checked file cleanup, and non-blocking timed Unix socket connect.
+  - `src/proto.rs`: Length-prefixed binary IPC framing (`u32 LE len + u8 tag + payload`, 32 MiB single-frame cap, 256 KiB chunked snapshot streaming, deadline-bounded control I/O) with bounded 4 MiB slow-client backpressure isolation.
   - `src/pty.rs`: Linux PTY, `termios`, original `umask` restoration, process-group signaling, and `OwnedFd`-backed RAII `TerminalGuard` on `rustix` + `rustix-openpty`.
   - `src/daemon.rs`: Per-session isolated `stay __daemon` process with single-threaded `polling` event loop, atomic snapshot cutover (`drain PTY -> shadow resize -> chunked Snapshot+ModeState -> LiveStreaming -> TIOCSWINSZ`), end-to-end input backpressure, whole-PGID termination tracking, initial-attach grace hold for short-lived commands, and detached-only `Event::PtyWrite` query replies.
-  - `src/cli.rs` & `src/client.rs`: `clap` CLI, transparent input passthrough with optional detach key filter, interruptible outer stdout writes, `SIGWINCH`/signal handling, and `termios`-first bounded outer terminal restoration.
+  - `src/cli.rs` & `src/client.rs`: `clap` CLI, transparent input passthrough with optional detach key filter, split termination/`SIGWINCH` self-pipes, interruptible outer stdout writes with explicit hard-error reporting, and `termios`-first bounded outer terminal restoration.
 
 ## Non-Goals (Explicitly Excluded)
 

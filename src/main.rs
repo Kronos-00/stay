@@ -27,9 +27,12 @@ fn run(cli: Cli) -> Result<i32, String> {
 
     if let Some(StayCommand::Daemon(args)) = cli.command {
         let scrollback = cli::parse_daemon_scrollback(&args.daemon_scrollback)?;
-        // `#10`: Validate raw readiness FD strictly before constructing OwnedFd.
+        // `#10`/`#72`: Only `__daemon` (a freshly exec'd process) takes exclusive ownership
+        // of the inherited `--readiness-fd` after validating FIFO/writable/FD_CLOEXEC.
         let readiness_fd = match args.readiness_fd {
-            Some(raw) => Some(daemon::validate_readiness_fd(raw).map_err(|e| e.to_string())?),
+            Some(raw) => Some(
+                unsafe { daemon::take_inherited_readiness_fd(raw) }.map_err(|e| e.to_string())?,
+            ),
             None => None,
         };
         let cfg = DaemonConfig {

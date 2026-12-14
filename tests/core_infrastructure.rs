@@ -995,8 +995,8 @@ fn cli_list_tolerates_unresponsive_socket_without_hanging() {
     spawn_session_via_bin(rt.path(), "good", 80, 24, &["/bin/sh", "-c", "sleep 20"]);
 
     // Create a fake hung session whose lock is held and socket accepts but NEVER responds.
-    let hung_lock = runtime::acquire_session_lock(rt.path(), "hung").unwrap();
-    let _hung_listener = runtime::bind_session_socket(&hung_lock).unwrap();
+    let mut hung_lock = runtime::acquire_session_lock(rt.path(), "hung").unwrap();
+    let _hung_listener = runtime::bind_session_socket(&mut hung_lock).unwrap();
 
     let t0 = Instant::now();
     let out = Command::new(stay_bin())
