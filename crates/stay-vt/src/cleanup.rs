@@ -6,6 +6,7 @@ pub struct DetachCleanupState {
     pub alt_screen: bool,
     pub has_scroll_region: bool,
     pub kitty_keyboard_depth: usize,
+    pub primary_kitty_keyboard_depth: usize,
     pub mouse_active: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,

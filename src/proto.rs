@@ -13,10 +13,15 @@ use thiserror::Error;
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Hard ceiling on a single frame payload (32 MiB) to guard against malformed/hostile input.
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
+/// Chunk size used for streaming `Frame::Snapshot` slices (256 KiB).
+pub const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
 /// Header size: 4-byte LE payload length + 1-byte frame tag.
 pub const FRAME_HEADER_LEN: usize = 5;
 /// Default per-client live streaming outbound queue cap (4 MiB).
 pub const MAX_CLIENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes read per single `FrameReader::read_from` call so callers can drain frames
+/// incrementally without false coalesced-length rejections.
+const MAX_READ_BURST: usize = 256 * 1024;
 
 // Client -> Server tags
 const TAG_ATTACH: u8 = 0x01;
@@ -414,11 +419,14 @@ fn encode_mode_state(buf: &mut Vec<u8>, state: &DetachCleanupState) {
     buf.extend_from_slice(&flags.to_le_bytes());
     let depth = u32::try_from(state.kitty_keyboard_depth).unwrap_or(u32::MAX);
     buf.extend_from_slice(&depth.to_le_bytes());
+    let primary_depth = u32::try_from(state.primary_kitty_keyboard_depth).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&primary_depth.to_le_bytes());
 }
 
 fn decode_mode_state(r: &mut SliceReader<'_>) -> Result<DetachCleanupState, ProtoError> {
     let flags = r.read_u16()?;
     let depth = r.read_u32()? as usize;
+    let primary_depth = r.read_u32()? as usize;
     Ok(DetachCleanupState {
         alt_screen: (flags & (1 << 0)) != 0,
         has_scroll_region: (flags & (1 << 1)) != 0,
@@ -430,6 +438,7 @@ fn decode_mode_state(r: &mut SliceReader<'_>) -> Result<DetachCleanupState, Prot
         modify_other_keys: (flags & (1 << 7)) != 0,
         sync_output: (flags & (1 << 8)) != 0,
         kitty_keyboard_depth: depth,
+        primary_kitty_keyboard_depth: primary_depth,
     })
 }
 
@@ -610,6 +619,8 @@ pub enum ReadStatus {
 }
 
 /// Incremental non-blocking frame decoder.
+/// Validates each frame's declared `payload_len <= MAX_FRAME_LEN` individually so valid coalesced
+/// frames (e.g. a 32 MiB Snapshot followed by Output) are never falsely rejected.
 #[derive(Debug, Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
@@ -628,11 +639,28 @@ impl FrameReader {
     }
 
     /// Read available bytes from a non-blocking stream, handling `EINTR` and `EAGAIN`.
+    /// Reads in bounded bursts and stops as soon as at least one complete frame is buffered so
+    /// callers can decode frames incrementally without coalesced buffer blowup.
     pub fn read_from<R: Read>(&mut self, stream: &mut R) -> Result<ReadStatus, ProtoError> {
         self.compact_if_needed();
         let mut tmp = [0u8; 16 * 1024];
+        let mut total_read = 0usize;
         let mut got_any = false;
+
         loop {
+            if let Some(frame_total) = self.peek_frame_total_len()? {
+                if self.buffered_len() >= frame_total {
+                    return Ok(if got_any {
+                        ReadStatus::Progress
+                    } else {
+                        ReadStatus::Progress
+                    });
+                }
+            }
+            if total_read >= MAX_READ_BURST {
+                return Ok(ReadStatus::Progress);
+            }
+
             match stream.read(&mut tmp) {
                 Ok(0) => {
                     return Ok(if got_any {
@@ -643,16 +671,13 @@ impl FrameReader {
                 }
                 Ok(n) => {
                     self.buf.extend_from_slice(&tmp[..n]);
+                    total_read += n;
                     got_any = true;
-                    // Validate header early to prevent unbounded buffering of an oversized frame.
-                    if let Err(e) = self.peek_validate_header() {
-                        return Err(e);
-                    }
-                    if self.buffered_len() > MAX_FRAME_LEN + FRAME_HEADER_LEN {
-                        return Err(ProtoError::FrameTooLarge {
-                            len: self.buffered_len(),
-                            max: MAX_FRAME_LEN,
-                        });
+                    // Validate ONLY the current frame's declared payload length.
+                    if let Some(frame_total) = self.peek_frame_total_len()? {
+                        if self.buffered_len() >= frame_total {
+                            return Ok(ReadStatus::Progress);
+                        }
                     }
                     if n < tmp.len() {
                         return Ok(ReadStatus::Progress);
@@ -675,38 +700,31 @@ impl FrameReader {
         self.buf.len().saturating_sub(self.read_pos)
     }
 
-    fn peek_validate_header(&self) -> Result<(), ProtoError> {
-        if self.buffered_len() >= FRAME_HEADER_LEN {
-            let hdr = &self.buf[self.read_pos..self.read_pos + FRAME_HEADER_LEN];
-            let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-            if payload_len > MAX_FRAME_LEN {
-                return Err(ProtoError::FrameTooLarge {
-                    len: payload_len,
-                    max: MAX_FRAME_LEN,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Decode the next complete frame if present in the buffer.
-    pub fn next_frame(&mut self) -> Result<Option<Frame>, ProtoError> {
+    /// Validate the next frame header and return its total wire length (`FRAME_HEADER_LEN + payload_len`).
+    fn peek_frame_total_len(&self) -> Result<Option<usize>, ProtoError> {
         if self.buffered_len() < FRAME_HEADER_LEN {
             return Ok(None);
         }
         let hdr = &self.buf[self.read_pos..self.read_pos + FRAME_HEADER_LEN];
         let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        let tag = hdr[4];
         if payload_len > MAX_FRAME_LEN {
             return Err(ProtoError::FrameTooLarge {
                 len: payload_len,
                 max: MAX_FRAME_LEN,
             });
         }
-        let total = FRAME_HEADER_LEN + payload_len;
+        Ok(Some(FRAME_HEADER_LEN + payload_len))
+    }
+
+    /// Decode the next complete frame if present in the buffer.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, ProtoError> {
+        let Some(total) = self.peek_frame_total_len()? else {
+            return Ok(None);
+        };
         if self.buffered_len() < total {
             return Ok(None);
         }
+        let tag = self.buf[self.read_pos + 4];
         let payload_start = self.read_pos + FRAME_HEADER_LEN;
         let payload_end = self.read_pos + total;
         let frame = Frame::decode(tag, &self.buf[payload_start..payload_end])?;
@@ -743,8 +761,6 @@ pub struct WriteQueue {
     front_offset: usize,
     queued_bytes: usize,
     max_bytes: usize,
-    /// Extra temporary headroom for an initial snapshot larger than `max_bytes`.
-    initial_headroom: usize,
 }
 
 impl WriteQueue {
@@ -754,7 +770,6 @@ impl WriteQueue {
             front_offset: 0,
             queued_bytes: 0,
             max_bytes,
-            initial_headroom: 0,
         }
     }
 
@@ -766,11 +781,10 @@ impl WriteQueue {
         self.queued_bytes
     }
 
-    /// Push a frame subject to the bounded `max_bytes` cap (slow-client isolation).
+    /// Push a frame strictly subject to the bounded `max_bytes` cap (slow-client isolation).
     pub fn push_frame(&mut self, frame: &Frame) -> Result<(), ProtoOrOverflow> {
         let encoded = frame.encode().map_err(ProtoOrOverflow::Proto)?;
-        let cap = self.max_bytes.saturating_add(self.initial_headroom);
-        if self.queued_bytes.saturating_add(encoded.len()) > cap {
+        if self.queued_bytes.saturating_add(encoded.len()) > self.max_bytes {
             return Err(ProtoOrOverflow::Overflow(QueueOverflow {
                 queued: self.queued_bytes,
                 incoming: encoded.len(),
@@ -781,16 +795,29 @@ impl WriteQueue {
         Ok(())
     }
 
-    /// Push an initial snapshot or high-priority control frame (up to `MAX_FRAME_LEN`).
-    /// If an initial snapshot exceeds `max_bytes`, grants temporary headroom strictly bounded
-    /// by that snapshot's size until drained so subsequent live output remains capped at `max_bytes`.
-    pub fn push_priority_frame(&mut self, frame: &Frame) -> Result<(), ProtoError> {
+    /// Push a single one-shot terminal/control frame (such as `Detached`, `SessionExited`,
+    /// or initial `Attach` handshake) that must not be dropped right before connection close.
+    pub fn push_terminal_frame(&mut self, frame: &Frame) -> Result<(), ProtoError> {
         let encoded = frame.encode()?;
-        if self.chunks.is_empty() && encoded.len() > self.max_bytes {
-            self.initial_headroom = encoded.len();
-        }
         self.push_raw(encoded);
         Ok(())
+    }
+
+    /// Move all queued raw chunks from `other` into `self` in strict FIFO order.
+    pub fn append_queue(&mut self, other: &mut WriteQueue) {
+        if let Some(mut first) = other.chunks.pop_front() {
+            if other.front_offset > 0 {
+                first.drain(..other.front_offset);
+            }
+            if !first.is_empty() {
+                self.push_raw(first);
+            }
+        }
+        while let Some(chunk) = other.chunks.pop_front() {
+            self.push_raw(chunk);
+        }
+        other.front_offset = 0;
+        other.queued_bytes = 0;
     }
 
     fn push_raw(&mut self, data: Vec<u8>) {
@@ -802,8 +829,9 @@ impl WriteQueue {
     }
 
     /// Flush queued bytes to a non-blocking writer, handling short writes, `EINTR`, and `EAGAIN`.
-    /// Returns `Ok(true)` if the queue is now completely empty, `Ok(false)` if bytes remain.
-    pub fn flush_to<W: Write>(&mut self, writer: &mut W) -> io::Result<bool> {
+    /// Returns `Ok((drained_empty, bytes_written))`.
+    pub fn flush_to_with_count<W: Write>(&mut self, writer: &mut W) -> io::Result<(bool, usize)> {
+        let mut total_written = 0usize;
         while let Some(front) = self.chunks.front() {
             let slice = &front[self.front_offset..];
             match writer.write(slice) {
@@ -814,22 +842,28 @@ impl WriteQueue {
                     ));
                 }
                 Ok(n) => {
+                    total_written += n;
                     self.front_offset += n;
                     self.queued_bytes -= n;
-                    if self.initial_headroom > 0 {
-                        self.initial_headroom = self.initial_headroom.saturating_sub(n);
-                    }
                     if self.front_offset >= front.len() {
                         self.chunks.pop_front();
                         self.front_offset = 0;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok((false, total_written));
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(true)
+        Ok((true, total_written))
+    }
+
+    /// Flush queued bytes to a non-blocking writer. Returns `Ok(true)` if queue is now empty.
+    pub fn flush_to<W: Write>(&mut self, writer: &mut W) -> io::Result<bool> {
+        let (empty, _) = self.flush_to_with_count(writer)?;
+        Ok(empty)
     }
 }
 
@@ -895,6 +929,7 @@ fn read_exact_retry<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<(), P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn roundtrip_all_frame_variants() {
@@ -929,6 +964,7 @@ mod tests {
                 alt_screen: true,
                 has_scroll_region: true,
                 kitty_keyboard_depth: 3,
+                primary_kitty_keyboard_depth: 2,
                 mouse_active: true,
                 bracketed_paste: true,
                 focus_events: true,
@@ -968,7 +1004,6 @@ mod tests {
         for frame in frames {
             let wire = frame.encode().unwrap();
             let mut reader = FrameReader::new();
-            // Feed byte-by-byte to stress fragmentation handling
             for &b in &wire {
                 reader.push_bytes(&[b]);
             }
@@ -990,6 +1025,33 @@ mod tests {
             reader.next_frame(),
             Err(ProtoError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn coalesced_max_frame_plus_trailing_frame_does_not_false_reject() {
+        // #23 regression: a 32 MiB Snapshot coalesced with Output([42]) must decode cleanly.
+        let mut wire = Frame::Snapshot(vec![b'x'; MAX_FRAME_LEN]).encode().unwrap();
+        wire.extend_from_slice(&Frame::Output(vec![42]).encode().unwrap());
+
+        let mut cursor = Cursor::new(wire);
+        let mut reader = FrameReader::new();
+        let mut decoded = Vec::new();
+        loop {
+            match reader.read_from(&mut cursor).unwrap() {
+                ReadStatus::Eof => break,
+                ReadStatus::Progress | ReadStatus::WouldBlock => {
+                    while let Some(f) = reader.next_frame().unwrap() {
+                        decoded.push(f);
+                    }
+                }
+            }
+        }
+        assert_eq!(decoded.len(), 2);
+        match &decoded[0] {
+            Frame::Snapshot(b) => assert_eq!(b.len(), MAX_FRAME_LEN),
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+        assert_eq!(decoded[1], Frame::Output(vec![42]));
     }
 
     #[test]

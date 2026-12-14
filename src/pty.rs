@@ -1,12 +1,15 @@
-//! Linux PTY, termios, child spawning, process-group signaling, and RAII terminal guard.
+//! Linux PTY, termios, child spawning, process-group signaling, bounded stdout helpers,
+//! and lifetime-safe RAII `TerminalGuard`.
 
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::process::getuid;
@@ -17,6 +20,8 @@ use thiserror::Error;
 
 pub const DEFAULT_COLS: u16 = 80;
 pub const DEFAULT_ROWS: u16 = 24;
+/// Bounded timeout for writing detach cleanup bytes to outer stdout after `termios` restoration.
+const CLEANUP_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum PtyError {
@@ -59,7 +64,12 @@ pub fn normalize_initial_winsize(
 
 /// Open a Linux PTY pair with `O_CLOEXEC` on both ends, `O_NONBLOCK` on master,
 /// and a guaranteed non-zero initial `TIOCSWINSZ`.
-pub fn open_pty(cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) -> Result<(Pty, u16, u16), PtyError> {
+pub fn open_pty(
+    cols: u16,
+    rows: u16,
+    pixel_w: u16,
+    pixel_h: u16,
+) -> Result<(Pty, u16, u16), PtyError> {
     let (init_cols, init_rows, init_pw, init_ph) =
         normalize_initial_winsize(cols, rows, pixel_w, pixel_h);
     let winsize = Winsize {
@@ -130,14 +140,18 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
-/// Spawn a child process attached to the PTY slave, preserving full outer environment
-/// and injecting `STAY_SESSION=<session_name>`.
+/// Spawn a child process attached to the PTY slave, preserving full outer environment,
+/// restoring the caller's original `umask` (`#8`), and injecting both `STAY_SESSION=<name>`
+/// and `STAY_RUNTIME_DIR=<canonical_runtime_dir>` (`#25`).
 ///
-/// Consumes `slave_fd` so the parent daemon closes the slave immediately after spawn,
-/// ensuring PTY master sees `EIO`/EOF when the child process group exits.
+/// Consumes `slave_fd` so the parent daemon closes the slave immediately after spawn.
+/// Does NOT call `close_range` in `pre_exec` (`#7`) so Rust `std::process::Command`'s internal
+/// exec-error pipe reports `ENOENT` immediately; all daemon FDs carry `O_CLOEXEC`.
 pub fn spawn_in_pty(
     slave_fd: OwnedFd,
     session_name: &str,
+    runtime_dir: &Path,
+    orig_umask: libc::mode_t,
     command: &[String],
 ) -> Result<(Child, i32, Vec<String>), PtyError> {
     let resolved_cmd: Vec<String> = if command.is_empty() {
@@ -150,10 +164,20 @@ pub fn spawn_in_pty(
     let args = &resolved_cmd[1..];
     let slave_raw: RawFd = slave_fd.as_raw_fd();
 
+    let canonical_rt = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| {
+        if runtime_dir.is_absolute() {
+            runtime_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(runtime_dir))
+                .unwrap_or_else(|_| runtime_dir.to_path_buf())
+        }
+    });
+
     let mut cmd = Command::new(program);
     cmd.args(args);
     cmd.env("STAY_SESSION", session_name);
-    // Stdio will be replaced with slave_fd via dup2 in pre_exec; avoid leaking parent stdio.
+    cmd.env("STAY_RUNTIME_DIR", &canonical_rt);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -161,6 +185,9 @@ pub fn spawn_in_pty(
     // SAFETY: pre_exec only calls async-signal-safe POSIX/libc functions.
     unsafe {
         cmd.pre_exec(move || {
+            // Restore original user umask so daemon's restrictive 0o077 does not pollute child shell.
+            libc::umask(orig_umask);
+
             // Reset common signals to SIG_DFL.
             const SIGNALS: &[libc::c_int] = &[
                 libc::SIGHUP,
@@ -218,14 +245,6 @@ pub fn spawn_in_pty(
             if slave_raw > 2 {
                 libc::close(slave_raw);
             }
-
-            // Close any stray inherited file descriptors >= 3 (Linux 5.9+ close_range).
-            let _ = libc::syscall(
-                libc::SYS_close_range,
-                3usize,
-                u32::MAX as usize,
-                0usize,
-            );
             Ok(())
         });
     }
@@ -235,7 +254,6 @@ pub fn spawn_in_pty(
         source,
     })?;
 
-    // Explicitly close slave FD in daemon parent immediately.
     drop(slave_fd);
 
     let pgid = child.id() as i32;
@@ -289,6 +307,19 @@ pub fn kill_process_group(pgid: i32, sig: libc::c_int) -> io::Result<()> {
     }
 }
 
+/// Check whether ANY process in process group `-pgid` is still alive (`kill(-pgid, 0) != ESRCH`).
+pub fn pgid_is_alive(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
 /// Non-blocking `waitpid(pid, WNOHANG)`. Returns `Some(ChildExit)` when child terminated.
 pub fn try_wait_child(pid: i32) -> io::Result<Option<ChildExit>> {
     let mut status: libc::c_int = 0;
@@ -310,7 +341,6 @@ pub fn try_wait_child(pid: i32) -> io::Result<Option<ChildExit>> {
                     signal: Some(libc::WTERMSIG(status)),
                 }));
             }
-            // Stopped or continued; child is still alive.
             return Ok(None);
         }
         let err = io::Error::last_os_error();
@@ -327,48 +357,39 @@ pub fn try_wait_child(pid: i32) -> io::Result<Option<ChildExit>> {
     }
 }
 
-struct PanicTerminalState {
-    tty_fd: RawFd,
-    stdout_fd: RawFd,
-    orig_termios: Termios,
-    last_mode: Option<DetachCleanupState>,
-    active: bool,
-}
-
-static PANIC_TERMINAL_STATE: Mutex<Option<PanicTerminalState>> = Mutex::new(None);
-static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-fn ensure_panic_hook_installed() {
-    if PANIC_HOOK_INSTALLED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore_from_panic_state();
-            prev(info);
-        }));
-    }
-}
-
-fn restore_from_panic_state() {
-    if let Ok(mut guard) = PANIC_TERMINAL_STATE.lock() {
-        if let Some(ref mut st) = *guard {
-            if st.active {
-                st.active = false;
-                let tty = unsafe { BorrowedFd::borrow_raw(st.tty_fd) };
-                let _ = termios::tcsetattr(tty, OptionalActions::Now, &st.orig_termios);
-                let cleanup = ShadowTerminal::render_detach_cleanup(st.last_mode);
-                write_all_raw_fd(st.stdout_fd, &cleanup);
-            }
-        }
-    }
-}
-
-/// Write bytes directly to a raw FD (handling short writes and `EINTR`).
-pub fn write_all_raw_fd(fd: RawFd, mut data: &[u8]) {
+/// Best-effort bounded non-blocking-style write to a raw FD using `poll(POLLOUT)` so cleanup
+/// writes never hang indefinitely if the outer PTY stopped reading (`#14`).
+pub fn write_all_bounded_fd(fd: RawFd, mut data: &[u8], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while !data.is_empty() {
-        let rc = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc <= 0 {
+            if prc == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLOUT) == 0 {
+            continue;
+        }
+        let chunk = &data[..data.len().min(4096)];
+        let rc = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
         if rc > 0 {
             data = &data[rc as usize..];
         } else if rc == -1 {
@@ -383,80 +404,124 @@ pub fn write_all_raw_fd(fd: RawFd, mut data: &[u8]) {
     }
 }
 
-/// RAII guard for placing the outer terminal into raw mode and guaranteeing
-/// `termios` restoration + outer terminal mode cleanup on drop, signal, or panic.
-pub struct TerminalGuard {
-    tty_fd: RawFd,
-    stdout_fd: RawFd,
+struct SharedRestoreState {
+    tty_fd: OwnedFd,
+    stdout_fd: OwnedFd,
     orig_termios: Termios,
     last_mode: Option<DetachCleanupState>,
     restored: bool,
 }
 
+impl SharedRestoreState {
+    fn restore_once(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        // 1. ALWAYS restore original termios FIRST (never blocked by stalled stdout).
+        let _ = termios::tcsetattr(&self.tty_fd, OptionalActions::Now, &self.orig_termios);
+        // 2. Best-effort bounded cleanup write so a stalled outer PTY cannot wedge exit.
+        let cleanup = ShadowTerminal::render_detach_cleanup(self.last_mode);
+        write_all_bounded_fd(self.stdout_fd.as_raw_fd(), &cleanup, CLEANUP_WRITE_TIMEOUT);
+    }
+}
+
+static PANIC_TERMINAL_STATE: Mutex<Option<Arc<Mutex<SharedRestoreState>>>> = Mutex::new(None);
+static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_panic_hook_installed() {
+    if PANIC_HOOK_INSTALLED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let state = PANIC_TERMINAL_STATE
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(st) = state {
+                if let Ok(mut guard) = st.lock() {
+                    guard.restore_once();
+                }
+            }
+            prev(info);
+        }));
+    }
+}
+
+/// Lifetime-safe RAII guard for placing the outer terminal into raw mode.
+/// Holds dedicated `dup(FD_CLOEXEC)` `OwnedFd` handles (`#34`) so neither normal drop nor the
+/// global panic hook can ever operate on a closed or recycled FD number.
+pub struct TerminalGuard {
+    state: Arc<Mutex<SharedRestoreState>>,
+}
+
 impl TerminalGuard {
-    /// Save current `termios` on `tty_fd`, install panic-hook recovery, and enter raw mode.
-    pub fn enter_raw(tty_fd: RawFd, stdout_fd: RawFd) -> Result<Self, PtyError> {
-        let borrowed = unsafe { BorrowedFd::borrow_raw(tty_fd) };
-        let orig = termios::tcgetattr(borrowed).map_err(|e| PtyError::Termios(io::Error::from(e)))?;
+    /// Save current `termios` on `tty_fd`, duplicate `tty_fd` & `stdout_fd` as owned `FD_CLOEXEC`
+    /// descriptors, install panic-hook recovery, and enter raw mode.
+    pub fn enter_raw(tty_fd: BorrowedFd<'_>, stdout_fd: BorrowedFd<'_>) -> Result<Self, PtyError> {
+        let dup_tty = rustix::io::fcntl_dupfd_cloexec(tty_fd, 3)
+            .map_err(|e| PtyError::Termios(io::Error::from(e)))?;
+        let dup_stdout = rustix::io::fcntl_dupfd_cloexec(stdout_fd, 3)
+            .map_err(|e| PtyError::Termios(io::Error::from(e)))?;
+
+        let orig =
+            termios::tcgetattr(&dup_tty).map_err(|e| PtyError::Termios(io::Error::from(e)))?;
 
         ensure_panic_hook_installed();
+
+        let state = Arc::new(Mutex::new(SharedRestoreState {
+            tty_fd: dup_tty,
+            stdout_fd: dup_stdout,
+            orig_termios: orig.clone(),
+            last_mode: None,
+            restored: false,
+        }));
+
         if let Ok(mut slot) = PANIC_TERMINAL_STATE.lock() {
-            *slot = Some(PanicTerminalState {
-                tty_fd,
-                stdout_fd,
-                orig_termios: orig.clone(),
-                last_mode: None,
-                active: true,
-            });
+            *slot = Some(Arc::clone(&state));
         }
 
-        let mut raw = orig.clone();
+        let mut raw = orig;
         raw.make_raw();
-        if let Err(e) = termios::tcsetattr(borrowed, OptionalActions::Now, &raw) {
+        let set_res = {
+            let guard = state.lock().expect("terminal guard mutex poisoned");
+            termios::tcsetattr(&guard.tty_fd, OptionalActions::Now, &raw)
+        };
+        if let Err(e) = set_res {
             if let Ok(mut slot) = PANIC_TERMINAL_STATE.lock() {
                 *slot = None;
             }
             return Err(PtyError::Termios(io::Error::from(e)));
         }
 
-        Ok(Self {
-            tty_fd,
-            stdout_fd,
-            orig_termios: orig,
-            last_mode: None,
-            restored: false,
-        })
+        Ok(Self { state })
     }
 
-    pub fn update_mode_state(&mut self, state: DetachCleanupState) {
-        self.last_mode = Some(state);
-        if let Ok(mut slot) = PANIC_TERMINAL_STATE.lock() {
-            if let Some(ref mut st) = *slot {
-                st.last_mode = Some(state);
-            }
+    pub fn update_mode_state(&mut self, mode: DetachCleanupState) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.last_mode = Some(mode);
         }
     }
 
     pub fn last_mode(&self) -> Option<DetachCleanupState> {
-        self.last_mode
+        self.state.lock().ok().and_then(|g| g.last_mode)
     }
 
-    /// Explicitly restore original `termios` and emit outer terminal detach cleanup once.
+    /// Explicitly restore original `termios` and emit bounded outer terminal detach cleanup once.
     pub fn restore_and_cleanup(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
         if let Ok(mut slot) = PANIC_TERMINAL_STATE.lock() {
-            if let Some(ref mut st) = *slot {
-                st.active = false;
+            if slot
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.state))
+            {
+                *slot = None;
             }
-            *slot = None;
         }
-        let borrowed = unsafe { BorrowedFd::borrow_raw(self.tty_fd) };
-        let _ = termios::tcsetattr(borrowed, OptionalActions::Now, &self.orig_termios);
-        let cleanup = ShadowTerminal::render_detach_cleanup(self.last_mode);
-        write_all_raw_fd(self.stdout_fd, &cleanup);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.restore_once();
+        }
     }
 }
 
@@ -471,34 +536,40 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::fd::FromRawFd;
-    use std::time::{Duration, Instant};
+    use std::path::PathBuf;
 
     #[test]
     fn zero_winsize_falls_back_to_80x24() {
         assert_eq!(normalize_initial_winsize(0, 0, 100, 200), (80, 24, 0, 0));
         assert_eq!(normalize_initial_winsize(0, 30, 0, 0), (80, 24, 0, 0));
-        assert_eq!(normalize_initial_winsize(120, 40, 960, 640), (120, 40, 960, 640));
+        assert_eq!(
+            normalize_initial_winsize(120, 40, 960, 640),
+            (120, 40, 960, 640)
+        );
     }
 
     #[test]
-    fn pty_spawn_preserves_env_and_injects_stay_session() {
+    fn pty_spawn_preserves_env_umask_and_injects_stay_vars() {
         let (pty, cols, rows) = open_pty(0, 0, 0, 0).unwrap();
         assert_eq!((cols, rows), (80, 24));
         let ws = get_terminal_winsize(&pty.controller).unwrap();
         assert_eq!((ws.0, ws.1), (80, 24));
 
-        // Setting 0x0 must be a safe no-op
         set_pty_winsize(&pty.controller, 0, 0, 0, 0).unwrap();
         let ws_after = get_terminal_winsize(&pty.controller).unwrap();
         assert_eq!((ws_after.0, ws_after.1), (80, 24));
 
+        let rt_dir = PathBuf::from("/tmp");
         let cmd = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "printf 'SESSION=%s TERM=%s\\n' \"$STAY_SESSION\" \"${TERM:-unset}\"".to_string(),
+            "printf 'SESSION=%s RT=%s UMASK=%s\\n' \"$STAY_SESSION\" \"$STAY_RUNTIME_DIR\" \"$(umask)\"".to_string(),
         ];
-        let (mut child, _pgid, _) = spawn_in_pty(pty.user, "pty-test-sess", &cmd).unwrap();
-        let mut master = unsafe { std::fs::File::from_raw_fd(rustix::fd::IntoRawFd::into_raw_fd(pty.controller)) };
+        let (mut child, _pgid, _) =
+            spawn_in_pty(pty.user, "pty-test-sess", &rt_dir, 0o022, &cmd).unwrap();
+        let mut master = unsafe {
+            std::fs::File::from_raw_fd(rustix::fd::IntoRawFd::into_raw_fd(pty.controller))
+        };
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = Vec::new();
@@ -509,7 +580,6 @@ mod tests {
                 Ok(n) => output.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if let Ok(Some(_)) = try_wait_child(child.id() as i32) {
-                        // Drain once more
                         std::thread::sleep(Duration::from_millis(20));
                         while let Ok(n) = master.read(&mut buf) {
                             if n == 0 {
@@ -530,23 +600,38 @@ mod tests {
         }
         let _ = child.wait();
         let text = String::from_utf8_lossy(&output);
-        assert!(
-            text.contains("SESSION=pty-test-sess"),
-            "missing STAY_SESSION in output: {text:?}"
-        );
+        assert!(text.contains("SESSION=pty-test-sess"), "got: {text:?}");
+        assert!(text.contains("RT=/tmp"), "missing STAY_RUNTIME_DIR: {text:?}");
+        assert!(text.contains("UMASK=0022"), "umask not restored: {text:?}");
+    }
+
+    #[test]
+    fn nonexistent_command_fails_immediately_with_enoent() {
+        let (pty, _, _) = open_pty(80, 24, 0, 0).unwrap();
+        let rt_dir = PathBuf::from("/tmp");
+        let cmd = vec!["/nonexistent__stay_cmd_check".to_string()];
+        let t0 = Instant::now();
+        let err = spawn_in_pty(pty.user, "bad-cmd", &rt_dir, 0o022, &cmd).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        match err {
+            PtyError::SpawnChild { source, .. } => {
+                assert_eq!(source.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected SpawnChild(NotFound), got {other:?}"),
+        }
     }
 
     #[test]
     fn sighup_plus_sigterm_terminates_interactive_bash_group() {
         let (pty, _, _) = open_pty(80, 24, 0, 0).unwrap();
+        let rt_dir = PathBuf::from("/tmp");
         let cmd = vec!["/bin/bash".to_string(), "-i".to_string()];
-        let (child, pgid, _) = spawn_in_pty(pty.user, "bash-kill-test", &cmd).unwrap();
+        let (child, pgid, _) =
+            spawn_in_pty(pty.user, "bash-kill-test", &rt_dir, 0o022, &cmd).unwrap();
         let pid = child.id() as i32;
 
-        // Give interactive bash a moment to initialize and install its SIGTERM handler.
         std::thread::sleep(Duration::from_millis(150));
 
-        // Send SIGHUP + SIGTERM + SIGCONT as mandated by ADR-002.
         kill_process_group(pgid, libc::SIGHUP).unwrap();
         kill_process_group(pgid, libc::SIGTERM).unwrap();
         kill_process_group(pgid, libc::SIGCONT).unwrap();
@@ -560,25 +645,22 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            exited.is_some(),
-            "interactive bash should exit promptly upon SIGHUP+SIGTERM+SIGCONT"
-        );
+        assert!(exited.is_some());
     }
 
     #[test]
-    fn terminal_guard_enters_raw_and_restores_termios() {
+    fn terminal_guard_owns_dup_fds_and_restores_termios() {
         let (pty, _, _) = open_pty(80, 24, 0, 0).unwrap();
-        let slave_fd = pty.user.as_raw_fd();
         let orig = termios::tcgetattr(&pty.user).unwrap();
         {
-            let mut guard = TerminalGuard::enter_raw(slave_fd, slave_fd).unwrap();
+            let mut guard = TerminalGuard::enter_raw(pty.user.as_fd(), pty.user.as_fd()).unwrap();
             let raw = termios::tcgetattr(&pty.user).unwrap();
             assert_ne!(orig.local_modes, raw.local_modes);
             guard.update_mode_state(DetachCleanupState {
                 alt_screen: true,
                 has_scroll_region: false,
                 kitty_keyboard_depth: 0,
+                primary_kitty_keyboard_depth: 0,
                 mouse_active: true,
                 bracketed_paste: false,
                 focus_events: false,

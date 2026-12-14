@@ -8,7 +8,7 @@ A lightweight, transparent Linux/WSL2 terminal session persistence CLI written i
 
 - **Persistence**: Close your terminal window, disconnect SSH, or kill the client—your background process keeps running indefinitely (no idle timeout).
 - **Transparency**: Native mouse wheel scrolling, native scrollbar, native text selection/double-click/copy-paste, original `$TERM` and shell environment, full TrueColor/Unicode/CJK/Emoji and TUI mouse support. No status bar, no Copy Mode, no prefix keybinding layer.
-- **Correctness**: Backed by a headless `alacritty_terminal` shadow VT engine (`crates/stay-vt`), restoring Primary scrollback + viewport, Alternate Screen, cursor, SGR/OSC 8 attributes, mouse/paste/focus/Kitty modes, and reflowed wrapped lines atomically with zero dropped, duplicated, or reordered output.
+- **Correctness**: Backed by a headless `alacritty_terminal` shadow VT engine (`crates/stay-vt`), restoring Primary scrollback + viewport, Alternate Screen, cursor, SGR/OSC 8 attributes, mouse/paste/focus/Kitty modes, and reflowed wrapped lines over an atomic snapshot cutover without dropping, duplicating, or reordering live output within buffer bounds.
 - **Minimalism**: One focused job—session persistence—with one isolated OS daemon process per session so a fault in one session never affects another.
 
 ## How `stay` Compares
@@ -84,7 +84,7 @@ Attaching to a session that already has an active client performs an automatic g
 | `--runtime-dir <DIR>` | `STAY_RUNTIME_DIR` | see below | Directory storing `<name>.sock` (`0600`) and `<name>.lock` (`0600`). Must be owned by the current user with `0700` permissions. |
 | `--allow-nested` | — | `false` | Permit attaching to a *different* session from within an existing `stay` session. Recursive self-attach (`STAY_SESSION == <name>`) is always forbidden. |
 
-Inside a hosted session, `stay` preserves your outer environment (`$TERM`, `$COLORTERM`, `$LANG`, `$LC_*`, `$SHELL`, `$PATH`, etc.) and injects `STAY_SESSION=<name>`.
+Inside a hosted session, `stay` preserves your outer environment (`$TERM`, `$COLORTERM`, `$LANG`, `$LC_*`, `$SHELL`, `$PATH`, original `umask`, etc.) and injects `STAY_SESSION=<name>` along with `STAY_RUNTIME_DIR=<canonical runtime dir>` so `stay detach` works from inside sessions even when started with a custom `--runtime-dir`.
 
 ### Socket Directory Resolution Order
 
@@ -101,11 +101,11 @@ To prevent `systemd-logind` from destroying sockets in `/run/user/<uid>` when `L
 
 - **`crates/stay-vt`**: Pure library crate wrapping `alacritty_terminal 0.26.0` (`default-features = false`) with a zero-extra-parser `vte::ansi::Handler` sidecar (`ShadowHandler`), lossless Primary + Alternate Screen double-buffer ANSI snapshot serializer, and outer-terminal detach cleanup generator.
 - **`stay` binary crate**:
-  - `src/runtime.rs`: Persistent runtime directory resolution, `0700`/`0600` ownership & mode verification, session name / `sun_path` validation, and race-free `flock(LOCK_EX | LOCK_NB)` arbitration + stale cleanup.
-  - `src/proto.rs`: Length-prefixed binary IPC framing (`u32 LE len + u8 tag + payload`, 32 MiB cap) with bounded 4 MiB slow-client backpressure isolation.
-  - `src/pty.rs`: Linux PTY, `termios`, process-group signaling, and RAII `TerminalGuard` on `rustix` + `rustix-openpty`.
-  - `src/daemon.rs`: Per-session isolated `stay __daemon` process with single-threaded `polling` event loop, atomic snapshot cutover (`drain PTY -> shadow resize -> Snapshot+ModeState -> LiveStreaming -> TIOCSWINSZ`), and detached-only `Event::PtyWrite` query replies.
-  - `src/cli.rs` & `src/client.rs`: `clap` CLI, transparent input passthrough with optional detach key filter, `SIGWINCH`/signal handling, and guaranteed outer terminal restoration.
+  - `src/runtime.rs`: Persistent runtime directory resolution, strict `0700` dir / `0600` non-symlink `S_ISSOCK` validation, magic-verified (`stay-session-lock-v1`) `flock(LOCK_EX | LOCK_NB)` arbitration, non-blocking timed socket connect, and race-free stale cleanup.
+  - `src/proto.rs`: Length-prefixed binary IPC framing (`u32 LE len + u8 tag + payload`, 32 MiB single-frame cap, 256 KiB chunked snapshot streaming) with bounded 4 MiB slow-client backpressure isolation.
+  - `src/pty.rs`: Linux PTY, `termios`, original `umask` restoration, process-group signaling, and `OwnedFd`-backed RAII `TerminalGuard` on `rustix` + `rustix-openpty`.
+  - `src/daemon.rs`: Per-session isolated `stay __daemon` process with single-threaded `polling` event loop, atomic snapshot cutover (`drain PTY -> shadow resize -> chunked Snapshot+ModeState -> LiveStreaming -> TIOCSWINSZ`), end-to-end input backpressure, whole-PGID termination tracking, initial-attach grace hold for short-lived commands, and detached-only `Event::PtyWrite` query replies.
+  - `src/cli.rs` & `src/client.rs`: `clap` CLI, transparent input passthrough with optional detach key filter, interruptible outer stdout writes, `SIGWINCH`/signal handling, and `termios`-first bounded outer terminal restoration.
 
 ## Non-Goals (Explicitly Excluded)
 

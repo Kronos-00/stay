@@ -27,6 +27,11 @@ fn run(cli: Cli) -> Result<i32, String> {
 
     if let Some(StayCommand::Daemon(args)) = cli.command {
         let scrollback = cli::parse_daemon_scrollback(&args.daemon_scrollback)?;
+        // `#10`: Validate raw readiness FD strictly before constructing OwnedFd.
+        let readiness_fd = match args.readiness_fd {
+            Some(raw) => Some(daemon::validate_readiness_fd(raw).map_err(|e| e.to_string())?),
+            None => None,
+        };
         let cfg = DaemonConfig {
             runtime_dir,
             name: args.name,
@@ -36,7 +41,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             pixel_h: args.pixel_h,
             scrollback,
             command: args.cmd,
-            readiness_fd: args.readiness_fd,
+            readiness_fd,
         };
         return Ok(daemon::run_daemon(cfg));
     }

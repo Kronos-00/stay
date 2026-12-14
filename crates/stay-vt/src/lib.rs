@@ -22,6 +22,11 @@ use crate::handler::{EventCollector, ShadowHandler, SidecarState};
 /// Hard upper bound on scrollback line count to guarantee bounded memory even for huge budgets.
 const MAX_SCROLLBACK_LINES: usize = 500_000;
 
+/// Maximum permitted terminal dimensions and total viewport cell count (Architecture v3).
+pub const MAX_TERM_COLS: u16 = 1024;
+pub const MAX_TERM_ROWS: u16 = 512;
+pub const MAX_TERM_CELLS: usize = 262_144;
+
 /// Estimated bytes per scrollback row (`Cell` = 24 B + row metadata overhead).
 const BYTES_PER_CELL: usize = 24;
 const ROW_OVERHEAD_BYTES: usize = 32;
@@ -198,7 +203,12 @@ impl ShadowTerminal {
     /// - Recalculates and updates Primary scrollback capacity when configured with
     ///   [`ScrollbackLimit::Bytes`], even if currently on Alternate Screen.
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
-        if cols == 0 || rows == 0 {
+        if cols == 0
+            || rows == 0
+            || cols > MAX_TERM_COLS
+            || rows > MAX_TERM_ROWS
+            || (cols as usize).saturating_mul(rows as usize) > MAX_TERM_CELLS
+        {
             return false;
         }
 
@@ -276,6 +286,7 @@ impl ShadowTerminal {
             alt_screen: in_alt,
             has_scroll_region: self.sidecar.scroll_region.is_some(),
             kitty_keyboard_depth: self.sidecar.active_kitty(in_alt).detach_pop_depth(),
+            primary_kitty_keyboard_depth: self.sidecar.active_kitty(false).detach_pop_depth(),
             mouse_active,
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             focus_events: mode.contains(TermMode::FOCUS_IN_OUT),

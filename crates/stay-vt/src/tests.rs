@@ -764,6 +764,7 @@ fn test_render_detach_cleanup_known_and_unknown_and_replay() {
         alt_screen: false,
         has_scroll_region: false,
         kitty_keyboard_depth: 0,
+        primary_kitty_keyboard_depth: 0,
         mouse_active: false,
         bracketed_paste: false,
         focus_events: false,

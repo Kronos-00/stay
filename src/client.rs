@@ -1,6 +1,15 @@
 //! Interactive client, detach key filter (including Kitty keyboard protocol),
 //! control subcommands (`list`, `detach`, `kill`), and outer terminal restoration.
+//!
+//! Hardened per Architecture Blueprint v3:
+//! - End-to-end stdin backpressure pausing `KEY_STDIN` when outbound queue reaches high water (`#12`).
+//! - Signal registration BEFORE `TerminalGuard::enter_raw`, interruptible `poll(POLLOUT|sig_read)`
+//!   stdout writes, and `termios`-first bounded cleanup (`#14`).
+//! - Total 500ms per-session budget in `stay list` with non-blocking connect (`#31`).
+//! - Control-character escaping in `stay list` COMMAND output (`#33`).
+//! - `TerminalGuard` holding dup'd `OwnedFd` handles (`#34`).
 
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -31,6 +40,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const CONCURRENT_START_WAIT: Duration = Duration::from_secs(3);
 const KITTY_PREFIX_FLUSH_TIMEOUT: Duration = Duration::from_millis(25);
+const CLIENT_OUT_HIGH_WATER: usize = 512 * 1024;
+const CLIENT_OUT_LOW_WATER: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -54,9 +65,6 @@ pub enum ClientError {
 }
 
 /// Stateful detach hotkey filter.
-/// - Zero buffering when `DetachKey::None` or when Kitty keyboard mode is inactive.
-/// - Recognizes raw control byte (e.g. `0x1c`) and, when Kitty keyboard mode is active,
-///   Kitty CSI-u encoding (e.g. `\x1b[92;5u`, `\x1b[92;5:1u`).
 #[derive(Debug)]
 pub struct DetachFilter {
     key: DetachKey,
@@ -116,7 +124,6 @@ impl DetachFilter {
             };
         }
 
-        // Kitty keyboard active: combine any pending prefix with new input.
         let mut combined = std::mem::take(&mut self.pending);
         self.pending_since = None;
         combined.extend_from_slice(input);
@@ -171,10 +178,6 @@ enum KittyMatch {
     NoMatch,
 }
 
-/// Match Kitty keyboard protocol CSI-u encoding for `Ctrl + <target_cp>`:
-/// `\x1b[<cp>[:<alt>...];<mod>[:<event>]u`
-/// where `(mod - 1) & 0x0f == 4` (pure Ctrl ignoring CapsLock/NumLock bits)
-/// and `<event>` is absent or `1` (press).
 fn match_kitty_ctrl_key(slice: &[u8], target_cp: u32) -> KittyMatch {
     if slice.is_empty() || slice[0] != 0x1b {
         return KittyMatch::NoMatch;
@@ -189,7 +192,6 @@ fn match_kitty_ctrl_key(slice: &[u8], target_cp: u32) -> KittyMatch {
         return KittyMatch::PartialPrefix;
     }
 
-    // Parse CSI parameters up to 'u' (cap scan length to 24 bytes).
     let max_scan = slice.len().min(24);
     let mut pos = 2;
     let mut saw_u = false;
@@ -211,7 +213,6 @@ fn match_kitty_ctrl_key(slice: &[u8], target_cp: u32) -> KittyMatch {
         if pos >= 24 {
             return KittyMatch::NoMatch;
         }
-        // Validate partial prefix against target codepoint so non-matching CSI sequences flush early.
         let params = &slice[2..pos];
         if !could_be_kitty_prefix(params, target_cp) {
             return KittyMatch::NoMatch;
@@ -252,8 +253,6 @@ fn match_kitty_ctrl_key(slice: &[u8], target_cp: u32) -> KittyMatch {
         return KittyMatch::NoMatch;
     }
 
-    // Kitty modifier bits are encoded as `1 + bitmask`: Shift=1, Alt=2, Ctrl=4, Super=8.
-    // Ignore CapsLock (64) and NumLock (128) bits.
     let bits = mod_val.saturating_sub(1);
     if (bits & 0x0f) == 4 {
         KittyMatch::Matched(pos)
@@ -273,6 +272,30 @@ fn could_be_kitty_prefix(params: &[u8], target_cp: u32) -> bool {
     } else {
         target_str.starts_with(cp_prefix)
     }
+}
+
+/// Sanitize control characters in strings printed to `stay list` so malicious/multiline
+/// command arguments cannot break table alignment or inject terminal escape sequences (`#33`).
+pub fn sanitize_display_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\x1b"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:x}}}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Create or attach to a session (`stay <name>` or `stay <name> -- <cmd...>`).
@@ -404,8 +427,8 @@ pub fn cmd_attach(
     attach_session(stream, name, detach_key)
 }
 
-/// List active sessions (`stay list` / `stay ls`) with per-session 500ms timeout
-/// and automatic race-free stale cleanup.
+/// List active sessions (`stay list` / `stay ls`) with a strict 500ms total per-session
+/// deadline across non-blocking connect + request + response (`#31`) and sanitized display (`#33`).
 pub fn cmd_list(runtime_dir: &Path) -> Result<i32, ClientError> {
     let names = runtime::list_session_names(runtime_dir)?;
     let mut rows: Vec<ListRow> = Vec::new();
@@ -415,16 +438,16 @@ pub fn cmd_list(runtime_dir: &Path) -> Result<i32, ClientError> {
         .unwrap_or(0);
 
     for name in names {
-        match runtime::probe_session(runtime_dir, &name)? {
-            ProbeStatus::Alive(mut stream) => {
-                let _ = stream.set_read_timeout(Some(STATUS_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(STATUS_TIMEOUT));
-                match query_status(&mut stream) {
+        let session_deadline = Instant::now() + STATUS_TIMEOUT;
+        let connect_budget = session_deadline.saturating_duration_since(Instant::now());
+        match runtime::probe_session_with_timeout(runtime_dir, &name, connect_budget) {
+            Ok(ProbeStatus::Alive(mut stream)) => {
+                match query_status_with_deadline(&mut stream, session_deadline) {
                     Ok(status) => rows.push(ListRow::from_status(status, now)),
                     Err(e) => {
                         rows.push(ListRow {
                             name,
-                            status: format!("error ({e})"),
+                            status: format!("error ({})", sanitize_display_str(&e.to_string())),
                             pid: "-".to_string(),
                             size: "-".to_string(),
                             uptime: "-".to_string(),
@@ -434,7 +457,7 @@ pub fn cmd_list(runtime_dir: &Path) -> Result<i32, ClientError> {
                     }
                 }
             }
-            ProbeStatus::StartingOrBusy => {
+            Ok(ProbeStatus::StartingOrBusy) => {
                 rows.push(ListRow {
                     name,
                     status: "starting".to_string(),
@@ -445,7 +468,18 @@ pub fn cmd_list(runtime_dir: &Path) -> Result<i32, ClientError> {
                     command: "-".to_string(),
                 });
             }
-            ProbeStatus::CleanedStale | ProbeStatus::NotFound => {}
+            Ok(ProbeStatus::CleanedStale | ProbeStatus::NotFound) => {}
+            Err(e) => {
+                rows.push(ListRow {
+                    name,
+                    status: format!("error ({})", sanitize_display_str(&e.to_string())),
+                    pid: "-".to_string(),
+                    size: "-".to_string(),
+                    uptime: "-".to_string(),
+                    history: "-".to_string(),
+                    command: "-".to_string(),
+                });
+            }
         }
     }
 
@@ -548,13 +582,27 @@ fn check_nested_env(target_name: &str, allow_nested: bool) -> Result<(), ClientE
         .map_err(ClientError::Message)
 }
 
-fn query_status(stream: &mut UnixStream) -> Result<SessionStatus, ClientError> {
+fn query_status_with_deadline(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<SessionStatus, ClientError> {
+    let rem_write = deadline.saturating_duration_since(Instant::now());
+    if rem_write.is_zero() {
+        return Err(ClientError::Message("timed out".to_string()));
+    }
+    let _ = stream.set_write_timeout(Some(rem_write));
     proto::send_frame_blocking(
         stream,
         &Frame::StatusReq {
             version: PROTOCOL_VERSION,
         },
     )?;
+
+    let rem_read = deadline.saturating_duration_since(Instant::now());
+    if rem_read.is_zero() {
+        return Err(ClientError::Message("timed out".to_string()));
+    }
+    let _ = stream.set_read_timeout(Some(rem_read));
     match proto::recv_frame_blocking(stream)? {
         Frame::StatusResp(st) => Ok(st),
         Frame::Error(msg) => Err(ClientError::Message(msg)),
@@ -572,6 +620,79 @@ fn current_stdio_winsize() -> (u16, u16, u16, u16) {
         .unwrap_or((pty::DEFAULT_COLS, pty::DEFAULT_ROWS, 0, 0))
 }
 
+/// Write bytes to outer `stdout_fd` in `<= 4096`-byte chunks while concurrently monitoring
+/// `sig_read_fd` and `term_sig` via `poll()` (`#14`), so a stalled outer terminal can NEVER
+/// prevent `SIGTERM`/`SIGINT`/`SIGHUP` from immediately restoring `termios` and exiting.
+fn write_stdout_interruptible(
+    stdout_fd: RawFd,
+    mut data: &[u8],
+    sig_read_fd: RawFd,
+    term_sig: &AtomicI32,
+) -> Result<(), i32> {
+    while !data.is_empty() {
+        let sig = term_sig.load(Ordering::SeqCst);
+        if sig != 0 {
+            return Err(sig);
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: stdout_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sig_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+        if prc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                let s = term_sig.load(Ordering::SeqCst);
+                if s != 0 {
+                    return Err(s);
+                }
+                continue;
+            }
+            return Ok(());
+        }
+
+        // Check signal readiness FIRST so termination preempts stalled stdout immediately.
+        let sig_now = term_sig.load(Ordering::SeqCst);
+        if sig_now != 0 {
+            return Err(sig_now);
+        }
+
+        if prc == 0 {
+            continue;
+        }
+
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Ok(());
+        }
+        if (pfds[0].revents & libc::POLLOUT) != 0 {
+            let chunk = &data[..data.len().min(4096)];
+            let rc = unsafe { libc::write(stdout_fd, chunk.as_ptr().cast(), chunk.len()) };
+            if rc > 0 {
+                data = &data[rc as usize..];
+            } else if rc == -1 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Ok(());
+            } else {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 enum LoopExit {
     Detached(DetachReason),
     SessionExited {
@@ -584,7 +705,10 @@ enum LoopExit {
 }
 
 /// Interactive terminal attach loop.
-/// Never sets `O_NONBLOCK` on inherited stdin/stdout FDs so parent shell terminal flags are untouched.
+/// - Registers signal handlers BEFORE entering raw mode (`#14`).
+/// - Holds dup'd `OwnedFd` in `TerminalGuard` (`#34`).
+/// - Applies stdin backpressure when outbound socket queue is full (`#12`).
+/// - Never sets `O_NONBLOCK` on inherited stdin/stdout FDs.
 pub fn attach_session(
     mut stream: UnixStream,
     name: &str,
@@ -600,16 +724,10 @@ pub fn attach_session(
         .or_else(|| pty::get_terminal_winsize(stdout_borrowed))
         .unwrap_or((pty::DEFAULT_COLS, pty::DEFAULT_ROWS, 0, 0));
 
-    let mut term_guard = if stdin_is_tty {
-        Some(TerminalGuard::enter_raw(stdin_fd, stdout_fd)?)
-    } else {
-        None
-    };
-
-    stream.set_nonblocking(true)?;
-
-    // Self-pipe for SIGWINCH / SIGTERM / SIGINT / SIGHUP.
+    // `#14`: Register signal self-pipe & flags BEFORE entering raw mode to close the startup race!
     let (mut sig_read, sig_write) = UnixStream::pair()?;
+    let _ = runtime::ensure_cloexec(sig_read.as_raw_fd());
+    let _ = runtime::ensure_cloexec(sig_write.as_raw_fd());
     sig_read.set_nonblocking(true)?;
     sig_write.set_nonblocking(true)?;
 
@@ -646,8 +764,49 @@ pub fn attach_session(
         signal_hook::low_level::pipe::register(libc::SIGINT, sig_write.try_clone()?)?;
     let pipe_hup_id = signal_hook::low_level::pipe::register(libc::SIGHUP, sig_write)?;
 
+    let unregister_signals = || {
+        signal_hook::low_level::unregister(pipe_winch_id);
+        signal_hook::low_level::unregister(pipe_term_id);
+        signal_hook::low_level::unregister(pipe_int_id);
+        signal_hook::low_level::unregister(pipe_hup_id);
+        signal_hook::low_level::unregister(winch_flag_id);
+        signal_hook::low_level::unregister(sig_term_hook);
+        signal_hook::low_level::unregister(sig_int_hook);
+        signal_hook::low_level::unregister(sig_hup_hook);
+    };
+
+    // If terminated before entering raw mode, exit immediately without touching termios.
+    let early_sig = term_sig.load(Ordering::SeqCst);
+    if early_sig != 0 {
+        unregister_signals();
+        return Ok(128 + early_sig);
+    }
+
+    let mut term_guard = if stdin_is_tty {
+        match TerminalGuard::enter_raw(stdin_borrowed, stdout_borrowed) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                unregister_signals();
+                return Err(ClientError::Pty(e));
+            }
+        }
+    } else {
+        None
+    };
+
+    let post_raw_sig = term_sig.load(Ordering::SeqCst);
+    if post_raw_sig != 0 {
+        if let Some(ref mut g) = term_guard {
+            g.restore_and_cleanup();
+        }
+        unregister_signals();
+        return Ok(128 + post_raw_sig);
+    }
+
+    stream.set_nonblocking(true)?;
+
     let mut write_queue = WriteQueue::new(MAX_CLIENT_QUEUE_BYTES);
-    write_queue.push_priority_frame(&Frame::Attach {
+    write_queue.push_terminal_frame(&Frame::Attach {
         version: PROTOCOL_VERSION,
         cols: init_cols,
         rows: init_rows,
@@ -658,6 +817,7 @@ pub fn attach_session(
 
     let poller = Poller::new()?;
     let mut stdin_registered = true;
+    let mut stdin_paused = false;
     unsafe {
         poller.add(
             &stream,
@@ -665,7 +825,6 @@ pub fn attach_session(
         )?;
         poller.add(&sig_read, Event::readable(KEY_SIG))?;
         if poller.add(&stdin_borrowed, Event::readable(KEY_STDIN)).is_err() {
-            // e.g. stdin is /dev/null or regular file where epoll returns EPERM.
             stdin_registered = false;
         }
     }
@@ -676,8 +835,14 @@ pub fn attach_session(
     let mut events = Events::new();
     let mut detach_sent = false;
     let mut detach_deadline: Option<Instant> = None;
+    let sig_read_raw = sig_read.as_raw_fd();
 
     let exit_reason = loop {
+        let pending_sig = term_sig.load(Ordering::SeqCst);
+        if pending_sig != 0 {
+            break LoopExit::Signal(pending_sig);
+        }
+
         let now = Instant::now();
         let timeout = match (filter.pending_deadline(), detach_deadline) {
             (Some(a), Some(b)) => Some(a.min(b).saturating_duration_since(now)),
@@ -693,13 +858,16 @@ pub fn attach_session(
             Err(_) => break LoopExit::Disconnected,
         }
 
-        // Flush expired Kitty ESC prefix if timer elapsed.
         if let Some(dl) = filter.pending_deadline() {
             if Instant::now() >= dl {
                 let flushed = filter.flush_pending();
                 if !flushed.is_empty() && !detach_sent {
                     let _ = write_queue.push_frame(&Frame::Input(flushed));
                     let _ = write_queue.flush_to(&mut stream);
+                    let _ = poller.modify(
+                        &stream,
+                        Event::new(KEY_SOCK, true, !write_queue.is_empty()),
+                    );
                 }
             }
         }
@@ -741,7 +909,7 @@ pub fn attach_session(
                             .or_else(|| pty::get_terminal_winsize(stdout_borrowed))
                         {
                             if cols > 0 && rows > 0 {
-                                let _ = write_queue.push_priority_frame(&Frame::Resize {
+                                let _ = write_queue.push_frame(&Frame::Resize {
                                     cols,
                                     rows,
                                     pixel_w: pw,
@@ -754,7 +922,6 @@ pub fn attach_session(
                     }
                 }
                 KEY_STDIN => {
-                    stdin_rearm = true;
                     let mut buf = [0u8; 4096];
                     let rc = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
                     if rc > 0 {
@@ -764,30 +931,40 @@ pub fn attach_session(
                                 .unwrap_or(false);
                             let out = filter.feed(&buf[..rc as usize], kitty_active);
                             if !out.forward.is_empty() {
-                                let _ = write_queue.push_frame(&Frame::Input(out.forward));
-                                let _ = write_queue.flush_to(&mut stream);
+                                // `#12`: Stdin is paused at 512 KiB (far below 4 MiB cap), so
+                                // this push always succeeds and never drops user paste bytes.
+                                if write_queue.push_frame(&Frame::Input(out.forward)).is_err() {
+                                    finished = Some(LoopExit::Disconnected);
+                                    break;
+                                }
+                                if write_queue.flush_to(&mut stream).is_err() {
+                                    finished = Some(LoopExit::Disconnected);
+                                    break;
+                                }
                                 sock_rearm = true;
+                                if write_queue.queued_bytes() >= CLIENT_OUT_HIGH_WATER {
+                                    stdin_paused = true;
+                                }
                             }
                             if out.detached {
                                 detach_sent = true;
                                 detach_deadline = Some(Instant::now() + Duration::from_millis(500));
-                                let _ = write_queue.push_priority_frame(&Frame::DetachReq {
+                                let _ = write_queue.push_terminal_frame(&Frame::DetachReq {
                                     version: PROTOCOL_VERSION,
                                 });
                                 let _ = write_queue.flush_to(&mut stream);
                                 sock_rearm = true;
                             }
                         }
+                        if !stdin_paused {
+                            stdin_rearm = true;
+                        }
                     } else if rc == 0 {
-                        // Stdin closed.
                         if stdin_is_tty {
-                            // Controlling terminal hung up -> detach cleanly without killing daemon.
                             finished = Some(LoopExit::Detached(DetachReason::Manual));
                             break;
                         } else {
-                            // Non-TTY test pipe EOF: deregister stdin, continue streaming output.
                             stdin_registered = false;
-                            stdin_rearm = false;
                             let _ = poller.delete(&stdin_borrowed);
                         }
                     } else {
@@ -798,6 +975,9 @@ pub fn attach_session(
                             finished = Some(LoopExit::Detached(DetachReason::Manual));
                             break;
                         }
+                        if !stdin_paused {
+                            stdin_rearm = true;
+                        }
                     }
                 }
                 KEY_SOCK => {
@@ -807,15 +987,21 @@ pub fn attach_session(
                             finished = Some(LoopExit::Disconnected);
                             break;
                         }
+                        // `#12`: Resume stdin reads once outbound queue drains below low water!
+                        if stdin_paused && write_queue.queued_bytes() <= CLIENT_OUT_LOW_WATER {
+                            stdin_paused = false;
+                            stdin_rearm = true;
+                        }
                     }
                     if ev.readable {
                         match reader.read_from(&mut stream) {
                             Ok(ReadStatus::Eof) => {
-                                // Drain any buffered frames before reporting disconnect.
                                 while let Ok(Some(frame)) = reader.next_frame() {
                                     if let Some(ex) = apply_server_frame(
                                         frame,
                                         stdout_fd,
+                                        sig_read_raw,
+                                        &term_sig,
                                         &mut last_mode,
                                         &mut term_guard,
                                     ) {
@@ -838,6 +1024,8 @@ pub fn attach_session(
                                         if let Some(ex) = apply_server_frame(
                                             frame,
                                             stdout_fd,
+                                            sig_read_raw,
+                                            &term_sig,
                                             &mut last_mode,
                                             &mut term_guard,
                                         ) {
@@ -876,7 +1064,7 @@ pub fn attach_session(
                 Event::new(KEY_SOCK, true, !write_queue.is_empty()),
             );
         }
-        if stdin_rearm && stdin_registered {
+        if stdin_rearm && stdin_registered && !stdin_paused {
             let _ = poller.modify(&stdin_borrowed, Event::readable(KEY_STDIN));
         }
         if sig_rearm {
@@ -890,22 +1078,14 @@ pub fn attach_session(
     if stdin_registered {
         let _ = poller.delete(&stdin_borrowed);
     }
+    unregister_signals();
 
-    signal_hook::low_level::unregister(pipe_winch_id);
-    signal_hook::low_level::unregister(pipe_term_id);
-    signal_hook::low_level::unregister(pipe_int_id);
-    signal_hook::low_level::unregister(pipe_hup_id);
-    signal_hook::low_level::unregister(winch_flag_id);
-    signal_hook::low_level::unregister(sig_term_hook);
-    signal_hook::low_level::unregister(sig_int_hook);
-    signal_hook::low_level::unregister(sig_hup_hook);
-
-    // Restore outer terminal termios & emit safe detach cleanup sequence.
+    // Restore outer terminal termios FIRST and emit bounded detach cleanup sequence (`#14`).
     if let Some(ref mut guard) = term_guard {
         guard.restore_and_cleanup();
     } else if rustix::termios::isatty(stdout_borrowed) {
         let cleanup = ShadowTerminal::render_detach_cleanup(last_mode);
-        pty::write_all_raw_fd(stdout_fd, &cleanup);
+        pty::write_all_bounded_fd(stdout_fd, &cleanup, Duration::from_millis(100));
     }
 
     match exit_reason {
@@ -940,13 +1120,19 @@ pub fn attach_session(
 fn apply_server_frame(
     frame: Frame,
     stdout_fd: RawFd,
+    sig_read_fd: RawFd,
+    term_sig: &AtomicI32,
     last_mode: &mut Option<DetachCleanupState>,
     term_guard: &mut Option<TerminalGuard>,
 ) -> Option<LoopExit> {
     match frame {
         Frame::Snapshot(bytes) | Frame::Output(bytes) => {
             if !bytes.is_empty() {
-                pty::write_all_raw_fd(stdout_fd, &bytes);
+                if let Err(sig) =
+                    write_stdout_interruptible(stdout_fd, &bytes, sig_read_fd, term_sig)
+                {
+                    return Some(LoopExit::Signal(sig));
+                }
             }
             None
         }
@@ -982,7 +1168,11 @@ impl ListRow {
         let cmd = if st.command.is_empty() {
             "-".to_string()
         } else {
-            st.command.join(" ")
+            st.command
+                .iter()
+                .map(|a| sanitize_display_str(a))
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         Self {
             name: st.name,
@@ -1090,12 +1280,10 @@ mod tests {
     #[test]
     fn detach_filter_kitty_encoding_complete_and_fragmented() {
         let mut f = DetachFilter::new(DetachKey::default());
-        // Full Kitty Ctrl+\ sequence
         let out = f.feed(b"hi\x1b[92;5u", true);
         assert!(out.detached);
         assert_eq!(out.forward, b"hi");
 
-        // Fragmented Kitty Ctrl+\ sequence with press event type `:1`
         let mut f2 = DetachFilter::new(DetachKey::default());
         let p1 = f2.feed(b"xy\x1b[92;", true);
         assert!(!p1.detached);
@@ -1105,16 +1293,22 @@ mod tests {
         assert!(p2.detached);
         assert!(p2.forward.is_empty());
 
-        // Non-matching Kitty sequence (e.g. Ctrl+C = 99;5u) passes through transparently
         let mut f3 = DetachFilter::new(DetachKey::default());
         let out3 = f3.feed(b"\x1b[99;5u", true);
         assert!(!out3.detached);
         assert_eq!(out3.forward, b"\x1b[99;5u");
         assert!(!f3.has_pending());
 
-        // Arrow key passes through transparently even in Kitty mode
         let out4 = f3.feed(b"\x1b[A", true);
         assert!(!out4.detached);
         assert_eq!(out4.forward, b"\x1b[A");
+    }
+
+    #[test]
+    fn sanitize_display_escapes_control_chars_and_preserves_utf8() {
+        assert_eq!(
+            sanitize_display_str("sh -c echo\nhi\r\t\x1b[31m中文\x07"),
+            "sh -c echo\\nhi\\r\\t\\x1b[31m中文\\x07"
+        );
     }
 }

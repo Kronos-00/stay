@@ -1,14 +1,16 @@
-//! Persistent runtime directory resolution, permission validation, session naming,
-//! and race-free `flock` arbitration + stale socket cleanup.
+//! Persistent runtime directory resolution, strict `0700`/`0600` permission & socket validation,
+//! magic-verified `flock` arbitration, non-blocking timed Unix connect, and race-free stale cleanup.
 
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{flock, FlockOperation};
 use rustix::process::geteuid;
@@ -18,6 +20,10 @@ use thiserror::Error;
 pub const MAX_SUN_PATH_BYTES: usize = 106;
 /// Maximum allowed session name length in bytes.
 pub const MAX_SESSION_NAME_LEN: usize = 64;
+/// Magic header identifying lock files owned by `stay`.
+pub const LOCK_MAGIC: &str = "stay-session-lock-v1";
+/// Default connect timeout for non-blocking socket probes.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -34,8 +40,17 @@ pub enum RuntimeError {
     #[error("insecure runtime directory '{path}': {reason}")]
     InsecureRuntimeDir { path: PathBuf, reason: String },
 
+    #[error("insecure session socket '{path}': {reason}")]
+    InsecureSocket { path: PathBuf, reason: String },
+
+    #[error("unrecognized or foreign lock file '{path}': {reason}")]
+    ForeignLockFile { path: PathBuf, reason: String },
+
     #[error("session '{name}' lock is already held by an active daemon")]
     AlreadyLocked { name: String },
+
+    #[error("timed out connecting to session socket '{path}'")]
+    ConnectTimeout { path: PathBuf },
 
     #[error("I/O error on '{path}': {source}")]
     Io {
@@ -48,6 +63,7 @@ pub enum RuntimeError {
 /// Metadata written to `<name>.lock` while the daemon holds the exclusive `flock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockMetadata {
+    pub session: String,
     pub daemon_pid: u32,
     pub child_pgid: u32,
     pub created_at: u64,
@@ -56,29 +72,57 @@ pub struct LockMetadata {
 impl LockMetadata {
     pub fn serialize(&self) -> String {
         format!(
-            "daemon_pid={}\nchild_pgid={}\ncreated_at={}\n",
-            self.daemon_pid, self.child_pgid, self.created_at
+            "magic={LOCK_MAGIC}\nsession={}\ndaemon_pid={}\nchild_pgid={}\ncreated_at={}\n",
+            self.session, self.daemon_pid, self.child_pgid, self.created_at
         )
     }
 
+    /// Parse a lock file, strictly requiring the `stay-session-lock-v1` magic header.
     pub fn parse(input: &str) -> Option<Self> {
+        let mut magic_ok = false;
+        let mut session = None;
         let mut daemon_pid = None;
         let mut child_pgid = None;
         let mut created_at = None;
         for line in input.lines() {
             let (k, v) = line.split_once('=')?;
             match k.trim() {
+                "magic" => magic_ok = v.trim() == LOCK_MAGIC,
+                "session" => session = Some(v.trim().to_string()),
                 "daemon_pid" => daemon_pid = v.trim().parse().ok(),
                 "child_pgid" => child_pgid = v.trim().parse().ok(),
                 "created_at" => created_at = v.trim().parse().ok(),
                 _ => {}
             }
         }
+        if !magic_ok {
+            return None;
+        }
         Some(Self {
+            session: session?,
             daemon_pid: daemon_pid?,
             child_pgid: child_pgid?,
             created_at: created_at?,
         })
+    }
+
+    /// Check whether a lock file contains the `stay` magic header for `expected_session`
+    /// (even if metadata fields are still being written during early daemon startup).
+    pub fn is_stay_lock_content(input: &str, expected_session: &str) -> bool {
+        let mut magic_ok = false;
+        let mut session_ok = false;
+        for line in input.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                return false;
+            };
+            match k.trim() {
+                "magic" => magic_ok = v.trim() == LOCK_MAGIC,
+                "session" => session_ok = v.trim() == expected_session,
+                "daemon_pid" | "child_pgid" | "created_at" => {}
+                _ => return false,
+            }
+        }
+        magic_ok && session_ok
     }
 }
 
@@ -87,6 +131,7 @@ impl LockMetadata {
 #[derive(Debug)]
 pub struct SessionLock {
     file: File,
+    name: String,
     lock_path: PathBuf,
     sock_path: PathBuf,
     dev: u64,
@@ -115,6 +160,19 @@ impl SessionLock {
             })
     }
 
+    fn write_initial_header(&mut self) -> Result<(), RuntimeError> {
+        let content = format!("magic={LOCK_MAGIC}\nsession={}\n", self.name);
+        self.file
+            .set_len(0)
+            .and_then(|()| self.file.seek(SeekFrom::Start(0)))
+            .and_then(|_| self.file.write_all(content.as_bytes()))
+            .and_then(|()| self.file.flush())
+            .map_err(|source| RuntimeError::Io {
+                path: self.lock_path.clone(),
+                source,
+            })
+    }
+
     /// Cleanly unlink `<name>.sock` and `<name>.lock` while still holding the lock,
     /// verifying inode identity first to eliminate any `flock`/`unlink` ABA race.
     pub fn cleanup_files(self) {
@@ -131,11 +189,11 @@ impl SessionLock {
 pub enum ProbeStatus {
     /// Connected to an active session daemon.
     Alive(UnixStream),
-    /// Confirmed stale via `flock` and removed stale `.sock`/`.lock`.
+    /// Confirmed stale via `flock` + magic verification and removed stale `.sock`/`.lock`.
     CleanedStale,
     /// Socket is not accepting yet, but `.lock` is held (daemon starting or busy).
     StartingOrBusy,
-    /// Neither `.sock` nor `.lock` exists.
+    /// Neither a valid `.sock` nor a stay-owned `.lock` exists.
     NotFound,
 }
 
@@ -229,10 +287,10 @@ fn passwd_home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Ensure the runtime directory exists with `0700` permissions and validate
-/// ownership (`st_uid == geteuid()`) and permissions (`(st_mode & 0o077) == 0`).
+/// Ensure the runtime directory exists with strict `0700` permissions and validate
+/// ownership (`st_uid == geteuid()`) and exact mode (`(st_mode & 0o7777) == 0o700`).
 pub fn ensure_runtime_dir(dir: &Path) -> Result<(), RuntimeError> {
-    if !dir.exists() {
+    if fs::symlink_metadata(dir).is_err() {
         if let Some(parent) = dir.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|source| RuntimeError::Io {
@@ -243,7 +301,6 @@ pub fn ensure_runtime_dir(dir: &Path) -> Result<(), RuntimeError> {
         }
         match DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {
-                // Ensure mode is strictly 0700 regardless of process umask.
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
                     RuntimeError::Io {
                         path: dir.to_path_buf(),
@@ -265,7 +322,7 @@ pub fn ensure_runtime_dir(dir: &Path) -> Result<(), RuntimeError> {
 }
 
 /// Validate an existing runtime directory: must be a real directory (not a symlink),
-/// owned by `geteuid()`, with `(mode & 0o077) == 0`.
+/// owned by `geteuid()`, with exact mode `0o700` (`(st_mode & 0o7777) == 0o700`).
 pub fn validate_runtime_dir(dir: &Path) -> Result<(), RuntimeError> {
     let meta = fs::symlink_metadata(dir).map_err(|source| RuntimeError::Io {
         path: dir.to_path_buf(),
@@ -297,11 +354,58 @@ pub fn validate_runtime_dir(dir: &Path) -> Result<(), RuntimeError> {
         });
     }
 
-    let mode = meta.mode() & 0o777;
-    if (mode & 0o077) != 0 {
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o700 {
         return Err(RuntimeError::InsecureRuntimeDir {
             path: dir.to_path_buf(),
-            reason: format!("permissions {:04o} are accessible to group/others (must be 0700)", mode),
+            reason: format!("permissions {:04o} do not match required 0700", mode),
+        });
+    }
+
+    Ok(())
+}
+
+/// Strictly validate a Unix domain socket path via `lstat` before connecting or cleaning:
+/// - Must NOT be a symlink
+/// - Must be a Unix socket (`S_ISSOCK`)
+/// - Must be owned by `geteuid()`
+/// - Must have exact permissions `0o600` (`(st_mode & 0o7777) == 0o600`)
+pub fn validate_socket_path(path: &Path) -> Result<(), RuntimeError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| RuntimeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(RuntimeError::InsecureSocket {
+            path: path.to_path_buf(),
+            reason: "socket path must not be a symlink".to_string(),
+        });
+    }
+    if !meta.file_type().is_socket() {
+        return Err(RuntimeError::InsecureSocket {
+            path: path.to_path_buf(),
+            reason: "path exists but is not a Unix domain socket".to_string(),
+        });
+    }
+
+    let expected_uid = geteuid().as_raw();
+    if meta.uid() != expected_uid {
+        return Err(RuntimeError::InsecureSocket {
+            path: path.to_path_buf(),
+            reason: format!(
+                "socket owned by uid {}, expected uid {}",
+                meta.uid(),
+                expected_uid
+            ),
+        });
+    }
+
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o600 {
+        return Err(RuntimeError::InsecureSocket {
+            path: path.to_path_buf(),
+            reason: format!("socket permissions {:04o} do not match required 0600", mode),
         });
     }
 
@@ -352,7 +456,7 @@ pub fn validate_session_name(name: &str) -> Result<(), RuntimeError> {
 }
 
 /// Compute and validate `<dir>/<name>.sock` and `<dir>/<name>.lock` paths,
-/// ensuring Linux `AF_UNIX` `sun_path` limit (`< 107` bytes).
+/// ensuring Linux `AF_UNIX` `sun_path` limit (`<= MAX_SUN_PATH_BYTES`).
 pub fn session_paths(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), RuntimeError> {
     validate_session_name(name)?;
     let sock_path = dir.join(format!("{name}.sock"));
@@ -369,14 +473,187 @@ pub fn session_paths(dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), Runti
     Ok((sock_path, lock_path))
 }
 
+/// Connect to a validated Unix domain socket using non-blocking `connect()` with a strict deadline.
+/// Prevents blocking indefinitely when a frozen daemon's listen backlog is full.
+pub fn connect_unix_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<UnixStream, RuntimeError> {
+    validate_socket_path(path)?;
+
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.len() > MAX_SUN_PATH_BYTES {
+        return Err(RuntimeError::SocketPathTooLong {
+            path: path.display().to_string(),
+            len: path_bytes.len(),
+            max: MAX_SUN_PATH_BYTES,
+        });
+    }
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let raw_fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw_fd == -1 {
+            return Err(RuntimeError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::last_os_error(),
+            });
+        }
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let rc = unsafe {
+            libc::connect(
+                owned_fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            let stream = UnixStream::from(owned_fd);
+            stream
+                .set_nonblocking(false)
+                .map_err(|source| RuntimeError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            return Ok(stream);
+        }
+
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS) => {
+                // Wait for POLLOUT up to remaining deadline, then inspect SO_ERROR.
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(RuntimeError::ConnectTimeout {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    let rem_ms = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as i32;
+                    let mut pfd = libc::pollfd {
+                        fd: owned_fd.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                    if prc == 0 {
+                        return Err(RuntimeError::ConnectTimeout {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    if prc == -1 {
+                        let pe = io::Error::last_os_error();
+                        if pe.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(RuntimeError::Io {
+                            path: path.to_path_buf(),
+                            source: pe,
+                        });
+                    }
+                    let mut so_err: libc::c_int = 0;
+                    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    let grc = unsafe {
+                        libc::getsockopt(
+                            owned_fd.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&mut so_err as *mut libc::c_int).cast(),
+                            &mut len,
+                        )
+                    };
+                    if grc == -1 {
+                        return Err(RuntimeError::Io {
+                            path: path.to_path_buf(),
+                            source: io::Error::last_os_error(),
+                        });
+                    }
+                    if so_err == 0 {
+                        let stream = UnixStream::from(owned_fd);
+                        stream
+                            .set_nonblocking(false)
+                            .map_err(|source| RuntimeError::Io {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                        return Ok(stream);
+                    }
+                    return Err(RuntimeError::Io {
+                        path: path.to_path_buf(),
+                        source: io::Error::from_raw_os_error(so_err),
+                    });
+                }
+            }
+            Some(libc::EAGAIN) => {
+                // Linux AF_UNIX returns EAGAIN when the listener's accept backlog is full.
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RuntimeError::ConnectTimeout {
+                        path: path.to_path_buf(),
+                    });
+                }
+                let step = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
+                std::thread::sleep(step);
+                // Re-validate before retrying.
+                validate_socket_path(path)?;
+                continue;
+            }
+            _ => {
+                return Err(RuntimeError::Io {
+                    path: path.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
+    }
+}
+
 /// Acquire the exclusive lifetime `flock` on `<name>.lock`.
-/// Retries if the file was unlinked concurrently between `open` and `flock`.
+/// Refuses to overwrite foreign non-`stay` files; retries cleanly on concurrent unlink.
 pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, RuntimeError> {
     ensure_runtime_dir(dir)?;
     let (sock_path, lock_path) = session_paths(dir, name)?;
+    let expected_uid = geteuid().as_raw();
 
     for _ in 0..8 {
-        let file = OpenOptions::new()
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RuntimeError::ForeignLockFile {
+                    path: lock_path,
+                    reason: "existing lock path is not a regular file".to_string(),
+                });
+            }
+            if meta.uid() != expected_uid {
+                return Err(RuntimeError::ForeignLockFile {
+                    path: lock_path,
+                    reason: format!("owned by uid {}, expected uid {}", meta.uid(), expected_uid),
+                });
+            }
+        }
+
+        let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
@@ -408,18 +685,44 @@ pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, Runti
             source,
         })?;
 
-        // Verify the lock file path still points to this exact inode (ABA protection).
-        if path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-            return Ok(SessionLock {
-                file,
-                lock_path,
-                sock_path,
-                dev: fd_meta.dev(),
-                ino: fd_meta.ino(),
+        if !fd_meta.is_file() || fd_meta.uid() != expected_uid {
+            return Err(RuntimeError::ForeignLockFile {
+                path: lock_path,
+                reason: "lock file failed regular-file / owner verification".to_string(),
             });
         }
-        // Inode was unlinked while we were acquiring the lock; drop and retry.
+
+        // Verify the lock file path still points to this exact inode (ABA protection).
+        if !path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
+            continue;
+        }
+
+        // If the lock file already had content, verify it belongs to `stay` before overwriting.
+        let mut existing = String::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_string(&mut existing))
+            .map_err(|source| RuntimeError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        if !existing.is_empty() && !LockMetadata::is_stay_lock_content(&existing, name) {
+            return Err(RuntimeError::ForeignLockFile {
+                path: lock_path,
+                reason: "existing .lock file does not carry stay-session-lock-v1 magic".to_string(),
+            });
+        }
+
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let mut lock = SessionLock {
+            file,
+            name: name.to_string(),
+            lock_path,
+            sock_path,
+            dev: fd_meta.dev(),
+            ino: fd_meta.ino(),
+        };
+        lock.write_initial_header()?;
+        return Ok(lock);
     }
 
     Err(RuntimeError::Io {
@@ -434,12 +737,25 @@ pub fn acquire_session_lock(dir: &Path, name: &str) -> Result<SessionLock, Runti
 /// Bind `<name>.sock` with `0600` permissions. Caller MUST already hold `SessionLock`.
 pub fn bind_session_socket(lock: &SessionLock) -> Result<UnixListener, RuntimeError> {
     let sock_path = lock.sock_path();
-    remove_if_exists(sock_path).map_err(|source| RuntimeError::Io {
+    // If an existing entry is present, ensure it is not a foreign regular file or symlink.
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(RuntimeError::InsecureSocket {
+                path: sock_path.to_path_buf(),
+                reason: "refusing to overwrite non-socket or symlink at socket path".to_string(),
+            });
+        }
+        remove_if_exists(sock_path).map_err(|source| RuntimeError::Io {
+            path: sock_path.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let listener = UnixListener::bind(sock_path).map_err(|source| RuntimeError::Io {
         path: sock_path.to_path_buf(),
         source,
     })?;
-
-    let listener = UnixListener::bind(sock_path).map_err(|source| RuntimeError::Io {
+    ensure_cloexec(listener.as_raw_fd()).map_err(|source| RuntimeError::Io {
         path: sock_path.to_path_buf(),
         source,
     })?;
@@ -454,80 +770,191 @@ pub fn bind_session_socket(lock: &SessionLock) -> Result<UnixListener, RuntimeEr
     Ok(listener)
 }
 
-/// Probe a session socket and perform race-free stale cleanup if confirmed dead via `flock`.
+/// Ensure `FD_CLOEXEC` is set on a file descriptor.
+pub fn ensure_cloexec(fd: libc::c_int) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & libc::FD_CLOEXEC) == 0 {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Probe a session socket with the default connect timeout.
 pub fn probe_session(dir: &Path, name: &str) -> Result<ProbeStatus, RuntimeError> {
-    if !dir.exists() {
+    probe_session_with_timeout(dir, name, DEFAULT_CONNECT_TIMEOUT)
+}
+
+/// Probe a session socket and perform race-free stale cleanup ONLY when confirmed dead via `flock`
+/// AND verified as `stay`-owned (never deletes unrelated user `.lock` files or unsafe sockets).
+pub fn probe_session_with_timeout(
+    dir: &Path,
+    name: &str,
+    connect_timeout: Duration,
+) -> Result<ProbeStatus, RuntimeError> {
+    if fs::symlink_metadata(dir).is_err() {
         validate_session_name(name)?;
         return Ok(ProbeStatus::NotFound);
     }
     validate_runtime_dir(dir)?;
     let (sock_path, lock_path) = session_paths(dir, name)?;
 
-    match UnixStream::connect(&sock_path) {
-        Ok(stream) => return Ok(ProbeStatus::Alive(stream)),
-        Err(err) => match err.kind() {
-            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => {}
-            io::ErrorKind::WouldBlock => return Ok(ProbeStatus::StartingOrBusy),
-            _ => {
-                // Other errors (e.g. PermissionDenied) must be surfaced explicitly.
-                return Err(RuntimeError::Io {
-                    path: sock_path,
-                    source: err,
-                });
-            }
-        },
+    let sock_meta = match fs::symlink_metadata(&sock_path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RuntimeError::Io {
+                path: sock_path,
+                source,
+            });
+        }
+    };
+
+    if sock_meta.is_some() {
+        // Strict lstat validation BEFORE connecting or cleaning.
+        validate_socket_path(&sock_path)?;
+        match connect_unix_with_timeout(&sock_path, connect_timeout) {
+            Ok(stream) => return Ok(ProbeStatus::Alive(stream)),
+            Err(RuntimeError::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(e) => return Err(e),
+        }
     }
 
-    let sock_exists = fs::symlink_metadata(&sock_path).is_ok();
-    let lock_exists = fs::symlink_metadata(&lock_path).is_ok();
-    if !sock_exists && !lock_exists {
+    let lock_meta = match fs::symlink_metadata(&lock_path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RuntimeError::Io {
+                path: lock_path,
+                source,
+            });
+        }
+    };
+
+    if sock_meta.is_none() && lock_meta.is_none() {
         return Ok(ProbeStatus::NotFound);
     }
 
-    // Attempt non-blocking exclusive flock on `<name>.lock` to prove the daemon is dead.
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .map_err(|source| RuntimeError::Io {
-            path: lock_path.clone(),
-            source,
-        })?;
+    let expected_uid = geteuid().as_raw();
 
-    match flock(&lock_file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {
-            let fd_meta = lock_file.metadata().map_err(|source| RuntimeError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-            // Confirm lock inode still matches path before removing anything.
-            if !path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
+    if let Some(lm) = lock_meta {
+        // Never touch symlinks, directories, or foreign-owned files.
+        if lm.file_type().is_symlink() || !lm.is_file() || lm.uid() != expected_uid {
+            return Ok(ProbeStatus::NotFound);
+        }
+
+        // Open existing `.lock` WITHOUT O_CREAT; acquire non-blocking flock.
+        let mut lock_file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ProbeStatus::NotFound),
+            Err(source) => {
+                return Err(RuntimeError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        };
+
+        match flock(&lock_file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let fd_meta = lock_file.metadata().map_err(|source| RuntimeError::Io {
+                    path: lock_path.clone(),
+                    source,
+                })?;
+                if !path_matches_inode(&lock_path, fd_meta.dev(), fd_meta.ino()) {
+                    return Ok(ProbeStatus::StartingOrBusy);
+                }
+
+                // Read lock content and verify magic before EVER deleting `.lock`!
+                let mut content = String::new();
+                lock_file
+                    .read_to_string(&mut content)
+                    .map_err(|source| RuntimeError::Io {
+                        path: lock_path.clone(),
+                        source,
+                    })?;
+
+                let is_verified_stay_lock = LockMetadata::is_stay_lock_content(&content, name)
+                    || (content.is_empty() && sock_meta.is_some());
+
+                if !is_verified_stay_lock {
+                    // Unrelated user file (e.g. `sample.lock` with arbitrary text): NEVER delete!
+                    return Ok(ProbeStatus::NotFound);
+                }
+
+                // Re-check connect once while holding the lock.
+                if sock_meta.is_some() {
+                    if let Ok(stream) = connect_unix_with_timeout(&sock_path, connect_timeout) {
+                        return Ok(ProbeStatus::Alive(stream));
+                    }
+                    let _ = remove_if_exists(&sock_path);
+                }
+                let _ = remove_if_exists(&lock_path);
+                drop(lock_file);
+                Ok(ProbeStatus::CleanedStale)
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(ProbeStatus::StartingOrBusy),
+            Err(err) => Err(RuntimeError::Io {
+                path: lock_path,
+                source: io::Error::from(err),
+            }),
+        }
+    } else {
+        // Stale validated `.sock` with no `.lock` file: take a temporary exclusive lock to clean safely.
+        let lock_file = match OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Ok(ProbeStatus::StartingOrBusy);
             }
-            // Re-check connect once while holding lock (defensive against socket-only orphan).
-            if let Ok(stream) = UnixStream::connect(&sock_path) {
-                return Ok(ProbeStatus::Alive(stream));
+            Err(source) => {
+                return Err(RuntimeError::Io {
+                    path: lock_path,
+                    source,
+                });
             }
-            let _ = remove_if_exists(&sock_path);
-            let _ = remove_if_exists(&lock_path);
-            drop(lock_file);
-            Ok(ProbeStatus::CleanedStale)
+        };
+        if flock(&lock_file, FlockOperation::NonBlockingLockExclusive).is_err() {
+            return Ok(ProbeStatus::StartingOrBusy);
         }
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(ProbeStatus::StartingOrBusy),
-        Err(err) => Err(RuntimeError::Io {
-            path: lock_path,
-            source: io::Error::from(err),
-        }),
+        if let Ok(stream) = connect_unix_with_timeout(&sock_path, connect_timeout) {
+            let _ = remove_if_exists(&lock_path);
+            return Ok(ProbeStatus::Alive(stream));
+        }
+        let _ = remove_if_exists(&sock_path);
+        let _ = remove_if_exists(&lock_path);
+        drop(lock_file);
+        Ok(ProbeStatus::CleanedStale)
     }
 }
 
-/// Read metadata from `<name>.lock` if present and parseable.
+/// Read metadata from `<name>.lock` if present and carrying valid `stay-session-lock-v1` magic.
 pub fn read_lock_metadata(dir: &Path, name: &str) -> Result<Option<LockMetadata>, RuntimeError> {
     let (_, lock_path) = session_paths(dir, name)?;
-    let mut file = match File::open(&lock_path) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -548,7 +975,7 @@ pub fn read_lock_metadata(dir: &Path, name: &str) -> Result<Option<LockMetadata>
 
 /// Discover all candidate session names from `<dir>/*.sock` and `<dir>/*.lock`.
 pub fn list_session_names(dir: &Path) -> Result<Vec<String>, RuntimeError> {
-    if !dir.exists() {
+    if fs::symlink_metadata(dir).is_err() {
         return Ok(Vec::new());
     }
     validate_runtime_dir(dir)?;
@@ -652,7 +1079,6 @@ mod tests {
             ),
             PathBuf::from("/xdg/state/stay")
         );
-        // Relative XDG_STATE_HOME must be ignored
         assert_eq!(
             resolve_runtime_dir_with(
                 None,
@@ -693,15 +1119,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_insecure_permissions_and_symlinks() {
+    fn rejects_non_0700_dirs_and_symlinks() {
         let base = make_temp_dir("perm");
-        let insecure = base.join("wide");
-        fs::create_dir(&insecure).unwrap();
-        fs::set_permissions(&insecure, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            validate_runtime_dir(&insecure),
-            Err(RuntimeError::InsecureRuntimeDir { .. })
-        ));
+
+        for bad_mode in [0o755, 0o770, 0o500, 0o711] {
+            let d = base.join(format!("m{bad_mode:o}"));
+            fs::create_dir(&d).unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                matches!(
+                    validate_runtime_dir(&d),
+                    Err(RuntimeError::InsecureRuntimeDir { .. })
+                ),
+                "mode {:04o} must be rejected",
+                bad_mode
+            );
+            // Restore 0700 so remove_dir_all succeeds
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        }
 
         let real_dir = base.join("real");
         ensure_runtime_dir(&real_dir).unwrap();
@@ -716,6 +1151,55 @@ mod tests {
     }
 
     #[test]
+    fn preserves_unrelated_user_lock_files_and_validates_sockets() {
+        let base = make_temp_dir("userf");
+        let rt = base.join("rt");
+        ensure_runtime_dir(&rt).unwrap();
+
+        // #6: Unrelated user `.lock` file must NEVER be deleted by probe_session!
+        let sample_lock = rt.join("sample.lock");
+        fs::write(&sample_lock, b"example user data\n").unwrap();
+        assert!(matches!(
+            probe_session(&rt, "sample").unwrap(),
+            ProbeStatus::NotFound
+        ));
+        assert!(sample_lock.exists(), "unrelated user .lock file was deleted!");
+        assert_eq!(fs::read(&sample_lock).unwrap(), b"example user data\n");
+
+        // acquire_session_lock must also refuse to clobber unrelated `.lock` file
+        assert!(matches!(
+            acquire_session_lock(&rt, "sample"),
+            Err(RuntimeError::ForeignLockFile { .. })
+        ));
+
+        // #30: Socket symlink or non-0600 socket must be rejected without deleting/following
+        let target_sock_dir = base.join("ext");
+        ensure_runtime_dir(&target_sock_dir).unwrap();
+        let real_sock = target_sock_dir.join("real.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+        fs::set_permissions(&real_sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sym_sock = rt.join("sym.sock");
+        std::os::unix::fs::symlink(&real_sock, &sym_sock).unwrap();
+        assert!(matches!(
+            probe_session(&rt, "sym"),
+            Err(RuntimeError::InsecureSocket { .. })
+        ));
+        assert!(fs::symlink_metadata(&sym_sock).is_ok());
+
+        // Non-0600 socket rejected
+        let wide_sock = rt.join("wide.sock");
+        let _wide_listener = UnixListener::bind(&wide_sock).unwrap();
+        fs::set_permissions(&wide_sock, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(matches!(
+            probe_session(&rt, "wide"),
+            Err(RuntimeError::InsecureSocket { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn flock_arbitration_and_stale_cleanup() {
         let dir = make_temp_dir("flock");
         let rt = dir.join("rt");
@@ -723,6 +1207,7 @@ mod tests {
 
         let mut lock = acquire_session_lock(&rt, "alpha").unwrap();
         let meta = LockMetadata {
+            session: "alpha".to_string(),
             daemon_pid: 1234,
             child_pgid: 1235,
             created_at: 1700000000,
@@ -730,22 +1215,19 @@ mod tests {
         lock.write_metadata(&meta).unwrap();
         assert_eq!(read_lock_metadata(&rt, "alpha").unwrap(), Some(meta));
 
-        // Second lock attempt must fail with AlreadyLocked
         assert!(matches!(
             acquire_session_lock(&rt, "alpha"),
             Err(RuntimeError::AlreadyLocked { .. })
         ));
 
-        // Before socket is bound, probe sees StartingOrBusy and does NOT delete lock
         assert!(matches!(
             probe_session(&rt, "alpha").unwrap(),
             ProbeStatus::StartingOrBusy
         ));
         assert!(lock.lock_path().exists());
 
-        // Bind socket and drop listener while keeping lock -> still StartingOrBusy
         let listener = bind_session_socket(&lock).unwrap();
-        let sock_mode = fs::metadata(lock.sock_path()).unwrap().mode() & 0o777;
+        let sock_mode = fs::metadata(lock.sock_path()).unwrap().mode() & 0o7777;
         assert_eq!(sock_mode, 0o600);
         assert!(matches!(
             probe_session(&rt, "alpha").unwrap(),
@@ -757,14 +1239,12 @@ mod tests {
             ProbeStatus::StartingOrBusy
         ));
 
-        // Drop lock without cleaning files -> simulates SIGKILL daemon crash
         let sock_path = lock.sock_path().to_path_buf();
         let lock_path = lock.lock_path().to_path_buf();
         drop(lock);
         assert!(sock_path.exists());
         assert!(lock_path.exists());
 
-        // Probe must prove dead via flock and clean both files
         assert!(matches!(
             probe_session(&rt, "alpha").unwrap(),
             ProbeStatus::CleanedStale
