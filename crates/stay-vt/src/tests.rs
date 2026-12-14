@@ -7,8 +7,11 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, ModifyOtherKeys, NamedColor, Rgb};
 
-use crate::handler::ExtMouseEncoding;
-use crate::{DetachCleanupState, ScrollbackLimit, ShadowTerminal, TermSize};
+use crate::handler::{ExtMouseEncoding, MAX_HYPERLINK_BYTES, MAX_TITLE_BYTES, MAX_ZEROWIDTH_PER_CELL};
+use crate::{
+    DetachCleanupState, ScrollbackLimit, ShadowTerminal, TermSize, MAX_TERM_CELLS, MAX_TERM_COLS,
+    MAX_TERM_ROWS,
+};
 
 /// Extract trimmed text of a given grid line (can be negative for scrollback).
 fn line_text(st: &ShadowTerminal, line: i32) -> String {
@@ -87,6 +90,19 @@ fn assert_grids_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
         ga.cursor.point, gb.cursor.point,
         "{label}: cursor point mismatch"
     );
+    assert_eq!(
+        ga.cursor.input_needs_wrap, gb.cursor.input_needs_wrap,
+        "{label}: cursor input_needs_wrap mismatch"
+    );
+    assert_eq!(
+        ga.cursor.charsets, gb.cursor.charsets,
+        "{label}: cursor charsets mismatch"
+    );
+    assert_cell_eq(
+        &ga.cursor.template,
+        &gb.cursor.template,
+        &format!("{label} cursor.template"),
+    );
 }
 
 fn assert_modes_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
@@ -124,12 +140,48 @@ fn assert_modes_equal(a: &ShadowTerminal, b: &ShadowTerminal, label: &str) {
         a.sidecar.modify_other_keys, b.sidecar.modify_other_keys,
         "{label}: modify_other_keys mismatch"
     );
+    assert_eq!(
+        a.sidecar.active_charset, b.sidecar.active_charset,
+        "{label}: active_charset mismatch"
+    );
     assert_eq!(a.sidecar.title, b.sidecar.title, "{label}: title mismatch");
     assert_eq!(
         a.cleanup_state(),
         b.cleanup_state(),
         "{label}: cleanup_state mismatch"
     );
+}
+
+/// QA-signoff cutover equivalence harness:
+/// origin processes `prefix` -> snapshot replayed into fresh `replay` -> both process `suffix` ->
+/// verify 100% grid, cursor, pending-wrap, template brush, charsets, and mode equivalence.
+fn assert_cutover_equiv(
+    cols: u16,
+    rows: u16,
+    prefix: &[u8],
+    suffix: &[u8],
+    label: &str,
+) -> (ShadowTerminal, ShadowTerminal) {
+    let mut origin = ShadowTerminal::new(cols, rows, ScrollbackLimit::Lines(100));
+    origin.process_output(prefix);
+
+    let snap1 = origin.serialize_snapshot();
+    let snap2 = origin.serialize_snapshot();
+    assert_eq!(snap1, snap2, "{label}: serialize_snapshot must be idempotent");
+    assert!(
+        !snap1.windows(4).any(|w| w == b"\x1b[3J"),
+        "{label}: snapshot must never emit \\x1b[3J"
+    );
+
+    let mut replay = ShadowTerminal::new(cols, rows, ScrollbackLimit::Lines(100));
+    replay.process_output(&snap1);
+
+    origin.process_output(suffix);
+    replay.process_output(suffix);
+
+    assert_grids_equal(&origin, &replay, label);
+    assert_modes_equal(&origin, &replay, label);
+    (origin, replay)
 }
 
 /// Replay `src`'s snapshot into a brand-new `ShadowTerminal` of the same dimensions and scrollback.
@@ -589,17 +641,21 @@ fn test_synchronized_output_2026_closed_open_and_expired() {
     let snap = st.serialize_snapshot();
     assert!(snap.ends_with(b"\x1b[?2026l"));
 
-    // Fresh unclosed ?2026h frame: snapshot commits current frame and preserves open ?2026h state
+    // Fresh unclosed ?2026h frame: snapshot commits current frame, re-opens ?2026h, and
+    // replays the buffered bytes ("Buffered") so subsequent live bytes complete losslessly.
     st.process_output(b"\x1b[?2026hBuffered");
     assert!(st.cleanup_state().sync_output);
     let snap_open = st.serialize_snapshot();
-    assert!(snap_open.ends_with(b"\x1b[?2026l\x1b[?2026h"));
+    assert!(snap_open.ends_with(b"\x1b[?2026l\x1b[?2026hBuffered"));
 
-    // Round-trip applies "Hello Sync" immediately AND preserves sync_output == true
+    // Round-trip applies "Hello Sync" immediately AND preserves sync_output == true + buffered bytes
     let mut dst = ShadowTerminal::new(30, 5, ScrollbackLimit::Lines(10));
     dst.process_output(&snap_open);
     assert_eq!(line_text(&dst, 0), "Hello Sync");
     assert!(dst.cleanup_state().sync_output);
+    dst.process_output(b"End\x1b[?2026l");
+    assert_eq!(line_text(&dst, 0), "Hello SyncBufferedEnd");
+    assert!(!dst.cleanup_state().sync_output);
 
     // Wait past vte's 150ms SYNC_UPDATE_TIMEOUT: serialize_snapshot must flush expired sync buffer!
     thread::sleep(Duration::from_millis(180));
@@ -780,12 +836,12 @@ fn test_render_detach_cleanup_known_and_unknown_and_replay() {
     assert!(!idle_seq.contains("\x1b[<"));
     assert!(idle_seq.contains("\x1b[0m\x1b[?6l\x1b[?7h\x1b[0 q\x1b[?25h"));
 
-    // Dirty state -> emits targeted cleanup including ?1049l, \x1b[r, \x1b[<3u, mouse/paste/focus/etc.
+    // Dirty non-sync state -> emits targeted cleanup including ?1049l, \x1b[r, \x1b[<3u, mouse/paste/focus/etc.
     let mut dirty = ShadowTerminal::new(40, 10, ScrollbackLimit::Lines(20));
     dirty.process_output(
         b"primary\r\n\x1b[?1049hALT\x1b[2;8r\x1b[?6h\x1b[?7l\x1b[?25l\x1b[6 q\
           \x1b[>1u\x1b[>2u\x1b[>3u\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\
-          \x1b[?1h\x1b=\x1b[>4;2m\x1b[?2026h",
+          \x1b[?1h\x1b=\x1b[>4;2m",
     );
     let state = dirty.cleanup_state();
     assert!(state.alt_screen);
@@ -797,11 +853,11 @@ fn test_render_detach_cleanup_known_and_unknown_and_replay() {
     assert!(state.app_cursor);
     assert!(state.app_keypad);
     assert!(state.modify_other_keys);
-    assert!(state.sync_output);
+    assert!(!state.sync_output);
 
     let cleanup = ShadowTerminal::render_detach_cleanup(Some(state));
     let cleanup_str = String::from_utf8(cleanup.clone()).unwrap();
-    assert!(cleanup_str.contains("\x1b[?2026l"));
+    assert!(cleanup_str.starts_with("\x1b[?2026l"));
     assert!(cleanup_str.contains("\x1b[<3u"));
     assert!(cleanup_str.contains("\x1b[?1049l"));
     assert!(cleanup_str.contains("\x1b[r"));
@@ -934,5 +990,432 @@ fn test_adversarial_empty_title_and_csi_2j_scrollback_preservation() {
     let dst = round_trip(&mut src);
     assert_grids_equal(&src, &dst, "empty_title_and_ed2");
     assert_modes_equal(&src, &dst, "empty_title_and_ed2");
+}
+
+// ---------------------------------------------------------------------------
+// 12. Codex QA Sign-Off Objection Remediations (#11, #15, #16, #17, #18, #19,
+//     #20, #21, #22, #24, #35)
+// ---------------------------------------------------------------------------
+
+// #11 (fatal): Incomplete parser mid-sequence continuation (CSI, ESC, UTF-8, OSC, DCS, APC, PM, SOS)
+#[test]
+fn test_qa11_incomplete_parser_state_continuation() {
+    // 11a. Split CSI SGR: `\x1b[31` | `mRED`
+    let (_, replay) = assert_cutover_equiv(20, 4, b"ok \x1b[31", b"mRED", "qa11_split_csi");
+    assert_eq!(line_text(&replay, 0), "ok RED");
+    assert_eq!(
+        replay.term.grid()[Line(0)][Column(3)].fg,
+        Color::Named(NamedColor::Red)
+    );
+
+    // 11b. Split multi-byte UTF-8 ('中' = E4 B8 AD, '🚀' = F0 9F 9A 80)
+    let (_, replay_cjk) =
+        assert_cutover_equiv(20, 4, b"hi\xe4\xb8", b"\xad!", "qa11_split_utf8_3byte");
+    assert_eq!(line_text(&replay_cjk, 0), "hi中!");
+
+    let (_, replay_emoji) =
+        assert_cutover_equiv(20, 4, b"go\xf0\x9f\x9a", b"\x80!", "qa11_split_utf8_4byte");
+    assert_eq!(line_text(&replay_emoji, 0), "go🚀!");
+
+    // 11c. Split ESC sequence (`\x1b` | `(0qq`)
+    let (_, replay_esc) =
+        assert_cutover_equiv(20, 4, b"A\x1b", b"(0qq", "qa11_split_esc");
+    assert_eq!(line_text(&replay_esc, 0), "A──");
+
+    // 11d. Split OSC 2 title (including split ST `\x1b` | `\\`)
+    let (_, replay_osc) = assert_cutover_equiv(
+        20,
+        4,
+        b"X\x1b]2;split-ti",
+        b"tle\x07Y",
+        "qa11_split_osc_bel",
+    );
+    assert_eq!(replay_osc.stats().title.as_deref(), Some("split-title"));
+    assert_eq!(line_text(&replay_osc, 0), "XY");
+
+    let (_, replay_osc_st) = assert_cutover_equiv(
+        20,
+        4,
+        b"X\x1b]2;st-title\x1b",
+        b"\\Z",
+        "qa11_split_osc_st",
+    );
+    assert_eq!(replay_osc_st.stats().title.as_deref(), Some("st-title"));
+    assert_eq!(line_text(&replay_osc_st, 0), "XZ");
+
+    // 11e. Split DCS / APC / PM / SOS strings (must swallow payload until ST, not print it!)
+    for (name, intro) in [
+        ("dcs", b"\x1bPpayload".as_slice()),
+        ("apc", b"\x1b_payload".as_slice()),
+        ("pm", b"\x1b^payload".as_slice()),
+        ("sos", b"\x1bXpayload".as_slice()),
+    ] {
+        let (_, r) = assert_cutover_equiv(
+            20,
+            4,
+            intro,
+            b"-more\x1b\\AFTER",
+            &format!("qa11_split_{name}"),
+        );
+        assert_eq!(line_text(&r, 0), "AFTER");
+    }
+
+    // 11f. Bounded cap: > 64 KiB unclosed OSC stays bounded and resets cleanly on ESC c
+    let mut big = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+    let mut flood = b"\x1b]2;".to_vec();
+    flood.resize(128 * 1024, b'a');
+    big.process_output(&flood);
+    assert!(big.pending_parser.as_bytes().len() <= 64 * 1024);
+    big.process_output(b"\x18\x1bc"); // CAN cancels OSC, then RIS resets
+    assert!(big.pending_parser.is_empty());
+}
+
+// #16 (fatal): Snapshot mid-?2026h sync frame must NOT drop buffered bytes
+#[test]
+fn test_qa16_sync_output_mid_frame_snapshot_zero_loss() {
+    // Exact QA counterexample: 8x4, prefix `A\x1b[?2026hB`, suffix `C\x1b[?2026l` -> `ABC`
+    let (_, replay) = assert_cutover_equiv(
+        8,
+        4,
+        b"A\x1b[?2026hB",
+        b"C\x1b[?2026l",
+        "qa16_exact_counterexample",
+    );
+    assert_eq!(line_text(&replay, 0), "ABC");
+    assert!(!replay.cleanup_state().sync_output);
+
+    // Combined #16 + #11: unclosed ?2026h containing a split CSI sequence `\x1b[31`
+    let (_, replay_combo) = assert_cutover_equiv(
+        12,
+        4,
+        b"A\x1b[?2026h\x1b[31",
+        b"mRED\x1b[?2026l",
+        "qa16_plus_qa11_split_csi_inside_sync",
+    );
+    assert_eq!(line_text(&replay_combo, 0), "ARED");
+    assert_eq!(
+        replay_combo.term.grid()[Line(0)][Column(1)].fg,
+        Color::Named(NamedColor::Red)
+    );
+
+    // Unclosed ?2026h containing Alt Screen + text + cursor moves
+    let (_, replay_alt) = assert_cutover_equiv(
+        10,
+        4,
+        b"prim\x1b[?2026h\x1b[?1049h\x1b[2;3HHI",
+        b"!\x1b[?2026l",
+        "qa16_alt_inside_sync",
+    );
+    assert!(replay_alt.stats().alt_screen);
+    assert_eq!(line_text(&replay_alt, 1), "  HI!");
+}
+
+// #15 (fatal): Pending wrap (`input_needs_wrap`) preservation on Primary & Alt (incl. bottom-right & wide)
+#[test]
+fn test_qa15_pending_wrap_primary_and_alt_and_bottom_right() {
+    // Exact QA counterexample (Primary): 8x4, prefix `12345678`, suffix `Z`
+    let (_, replay_p) =
+        assert_cutover_equiv(8, 4, b"12345678", b"Z", "qa15_primary_row0");
+    assert_eq!(line_text(&replay_p, 0), "12345678");
+    assert_eq!(line_text(&replay_p, 1), "Z");
+    assert_eq!(replay_p.term.grid().cursor.point.line, Line(1));
+    assert_eq!(replay_p.term.grid().cursor.point.column, Column(1));
+    assert!(replay_p.term.grid()[Line(0)][Column(7)]
+        .flags
+        .contains(Flags::WRAPLINE));
+
+    // Exact QA counterexample (Alt Screen): 8x4, prefix `\x1b[?1049h\x1b[1;1H12345678`, suffix `Z`
+    let (_, replay_a) = assert_cutover_equiv(
+        8,
+        4,
+        b"prim\x1b[?1049h\x1b[1;1H12345678",
+        b"Z",
+        "qa15_alt_row0",
+    );
+    assert!(replay_a.stats().alt_screen);
+    assert_eq!(line_text(&replay_a, 0), "12345678");
+    assert_eq!(line_text(&replay_a, 1), "Z");
+    assert_eq!(replay_a.term.grid().cursor.point.line, Line(1));
+    assert_eq!(replay_a.term.grid().cursor.point.column, Column(1));
+
+    // Also verify Alt Screen soft-wrap preservation when entering Alt mid-row (without CUP 1;1)
+    let (_, replay_awrap) = assert_cutover_equiv(
+        8,
+        4,
+        b"prim\x1b[?1049h12345678",
+        b"Z",
+        "qa15_alt_midrow_wrap",
+    );
+    assert_eq!(line_text(&replay_awrap, 0), "    1234");
+    assert_eq!(line_text(&replay_awrap, 1), "5678Z");
+
+    // Bottom-right corner (R-1, C-1) on Primary AND Alt Screen: must NOT scroll on snapshot,
+    // and MUST scroll + wrap on suffix `Z`!
+    let (_, replay_pbr) = assert_cutover_equiv(
+        8,
+        4,
+        b"r0\r\nr1\r\nr2\r\n12345678",
+        b"Z",
+        "qa15_primary_bottom_right",
+    );
+    assert_eq!(replay_pbr.stats().history_lines, 1);
+    assert_eq!(line_text(&replay_pbr, -1), "r0");
+    assert_eq!(line_text(&replay_pbr, 2), "12345678");
+    assert_eq!(line_text(&replay_pbr, 3), "Z");
+
+    let (_, replay_abr) = assert_cutover_equiv(
+        8,
+        4,
+        b"\x1b[?1049h\x1b[4;1H12345678",
+        b"Z",
+        "qa15_alt_bottom_right",
+    );
+    assert_eq!(line_text(&replay_abr, 2), "12345678");
+    assert_eq!(line_text(&replay_abr, 3), "Z");
+
+    // Wide char occupying cols 6..8 (`123456中`) with active green brush different from cell's red fg!
+    let (_, replay_wide) = assert_cutover_equiv(
+        8,
+        4,
+        "123456\x1b[31m中\x1b[32m".as_bytes(),
+        b"Z",
+        "qa15_wide_char_pending_wrap_and_brush",
+    );
+    assert_eq!(line_text(&replay_wide, 0), "123456中");
+    assert_eq!(line_text(&replay_wide, 1), "Z");
+    assert_eq!(
+        replay_wide.term.grid()[Line(0)][Column(6)].fg,
+        Color::Named(NamedColor::Red)
+    );
+    assert_eq!(
+        replay_wide.term.grid()[Line(1)][Column(0)].fg,
+        Color::Named(NamedColor::Green)
+    );
+}
+
+// #17 (limiting): DECSC / DECRC (`ESC 7` / `ESC 8` / `CSI s` / `CSI u`) saved cursor slot
+#[test]
+fn test_qa17_decsc_decrc_saved_cursor_slot() {
+    // Exact QA counterexample: prefix `abc\x1b7\r\nDEF`, suffix `\x1b8!` -> row 0 `abc!`
+    let (_, replay) =
+        assert_cutover_equiv(16, 4, b"abc\x1b7\r\nDEF", b"\x1b8!", "qa17_primary_decsc");
+    assert_eq!(line_text(&replay, 0), "abc!");
+    assert_eq!(line_text(&replay, 1), "DEF");
+
+    // Saved cursor also preserves SGR color + DEC charset (`\x1b[31m\x1b(0\x1b7` -> `\x1b[0m\x1b(B` -> `\x1b8q`)
+    let (_, replay_attr) = assert_cutover_equiv(
+        16,
+        4,
+        b"ab\x1b[31m\x1b(0\x1b7\r\n\x1b[0m\x1b(Bcd",
+        b"\x1b8q",
+        "qa17_decsc_with_sgr_and_charset",
+    );
+    assert_eq!(line_text(&replay_attr, 0), "ab─");
+    assert_eq!(
+        replay_attr.term.grid()[Line(0)][Column(2)].fg,
+        Color::Named(NamedColor::Red)
+    );
+
+    // Saved cursor on Alt Screen (`CSI s` / `CSI u`)
+    let (_, replay_alt) = assert_cutover_equiv(
+        16,
+        4,
+        b"prim\x1b[?1049h\x1b[1;1HXYZ\x1b[s\r\n123",
+        b"\x1b[u?",
+        "qa17_alt_decsc",
+    );
+    assert_eq!(line_text(&replay_alt, 0), "XYZ?");
+    assert_eq!(line_text(&replay_alt, 1), "123");
+}
+
+// #18 (limiting): Primary cursor.template brush preserved across Alt Screen exit
+#[test]
+fn test_qa18_primary_brush_preserved_across_alt_exit() {
+    // Exact QA counterexample: prefix `\x1b[31mA\x1b[?1049h\x1b[32mB`, suffix `\x1b[?1049l!`
+    let (_, replay) = assert_cutover_equiv(
+        16,
+        4,
+        b"\x1b[31mA\x1b[?1049h\x1b[32mB",
+        b"\x1b[?1049l!",
+        "qa18_primary_brush_after_alt_exit",
+    );
+    assert!(!replay.stats().alt_screen);
+    assert_eq!(line_text(&replay, 0), "A!");
+    assert_eq!(
+        replay.term.grid()[Line(0)][Column(0)].fg,
+        Color::Named(NamedColor::Red)
+    );
+    assert_eq!(
+        replay.term.grid()[Line(0)][Column(1)].fg,
+        Color::Named(NamedColor::Red)
+    );
+}
+
+// #19 (limiting): DEC Special Graphics character sets (G0-G3, ESC ( 0, ESC ) 0, SO, SI)
+#[test]
+fn test_qa19_dec_special_graphics_charsets_and_cleanup() {
+    // Exact QA counterexample: prefix `\x1b(0qq`, suffix `x` -> `──│`
+    let (_, replay) =
+        assert_cutover_equiv(16, 4, b"\x1b(0qq", b"x", "qa19_g0_line_drawing");
+    assert_eq!(line_text(&replay, 0), "──│");
+
+    // G1 designated as Special Graphics and invoked via SO (`\x0e`)
+    let (_, replay_g1) =
+        assert_cutover_equiv(16, 4, b"\x1b)0\x0elq", b"k", "qa19_g1_so_line_drawing");
+    assert_eq!(line_text(&replay_g1, 0), "┌─┐");
+
+    // Primary G0 Special Graphics preserved across Alt Screen exit
+    let (_, replay_alt) = assert_cutover_equiv(
+        16,
+        4,
+        b"\x1b(0q\x1b[?1049h\x1b(BALT",
+        b"\x1b[?1049lx",
+        "qa19_primary_charset_after_alt_exit",
+    );
+    assert_eq!(line_text(&replay_alt, 0), "─│");
+
+    // render_detach_cleanup must reset G0 back to ASCII (`\x1b(B\x0f`)
+    let mut dirty = ShadowTerminal::new(16, 4, ScrollbackLimit::Lines(10));
+    dirty.process_output(b"\x1b(0\x1b)0\x0eqq");
+    let cleanup = ShadowTerminal::render_detach_cleanup(Some(dirty.cleanup_state()));
+    dirty.process_output(&cleanup);
+    dirty.process_output(b"\r\nx");
+    assert_eq!(line_text(&dirty, 0), "──");
+    assert_eq!(line_text(&dirty, 1), "x");
+}
+
+// #20 (fatal): Unclosed `?2026h` containing `?1049h` and `?1002h` cleaned up with zero residual
+#[test]
+fn test_qa20_cleanup_during_unclosed_sync_output_with_alt_and_mouse() {
+    let mut v = ShadowTerminal::new(20, 6, ScrollbackLimit::Lines(20));
+    v.process_output(b"shell$ \x1b[?2026h\x1b[?1049h\x1b[?1002h\x1b[>2u\x1b[2;5r");
+    let st = v.cleanup_state();
+    assert!(st.sync_output);
+
+    let cleanup = ShadowTerminal::render_detach_cleanup(Some(st));
+    v.process_output(&cleanup);
+
+    let after = v.cleanup_state();
+    assert!(!after.sync_output);
+    assert!(!after.alt_screen);
+    assert!(!after.mouse_active);
+    assert!(!after.has_scroll_region);
+    assert_eq!(after.kitty_keyboard_depth, 0);
+    assert_eq!(after.primary_kitty_keyboard_depth, 0);
+    assert!(!v.kitty_keyboard_active());
+    assert!(!v.stats().alt_screen);
+}
+
+// #21 (fatal): Primary Kitty keyboard stack popped when detaching from Alt Screen
+#[test]
+fn test_qa21_primary_kitty_stack_cleaned_on_detach_from_alt() {
+    // Exact QA counterexample: `\x1b[>1u\x1b[?1049h` -> cleanup -> Primary Kitty must be inactive!
+    let mut v = ShadowTerminal::new(20, 6, ScrollbackLimit::Lines(20));
+    v.process_output(b"\x1b[>1u\x1b[?1049h");
+    let st = v.cleanup_state();
+    assert!(st.alt_screen);
+    assert_eq!(st.kitty_keyboard_depth, 0);
+    assert_eq!(st.primary_kitty_keyboard_depth, 1);
+
+    let cleanup = ShadowTerminal::render_detach_cleanup(Some(st));
+    v.process_output(&cleanup);
+    assert!(!v.stats().alt_screen);
+    assert!(!v.kitty_keyboard_active());
+    assert_eq!(v.cleanup_state().kitty_keyboard_depth, 0);
+    assert_eq!(v.cleanup_state().primary_kitty_keyboard_depth, 0);
+
+    // Also test BOTH Primary (depth 2) AND Alt (depth 3) having Kitty stacks simultaneously
+    let mut v2 = ShadowTerminal::new(20, 6, ScrollbackLimit::Lines(20));
+    v2.process_output(b"\x1b[>1u\x1b[>3u\x1b[?1049h\x1b[>1u\x1b[>2u\x1b[>5u");
+    let st2 = v2.cleanup_state();
+    assert_eq!(st2.kitty_keyboard_depth, 3);
+    assert_eq!(st2.primary_kitty_keyboard_depth, 2);
+
+    let cleanup2 = ShadowTerminal::render_detach_cleanup(Some(st2));
+    v2.process_output(&cleanup2);
+    assert!(!v2.stats().alt_screen);
+    assert!(!v2.kitty_keyboard_active());
+    assert_eq!(v2.cleanup_state().kitty_keyboard_depth, 0);
+    assert_eq!(v2.cleanup_state().primary_kitty_keyboard_depth, 0);
+}
+
+// #22 (limiting): render_detach_cleanup resets IRM (`ESC[4h`) and LNM (`ESC[20h`)
+#[test]
+fn test_qa22_cleanup_resets_irm_and_lnm() {
+    for use_known in [true, false] {
+        let mut v = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+        v.process_output(b"\x1b[4h\x1b[20h");
+        assert!(v.term.mode().contains(TermMode::INSERT));
+        assert!(v.term.mode().contains(TermMode::LINE_FEED_NEW_LINE));
+
+        let cleanup = if use_known {
+            ShadowTerminal::render_detach_cleanup(Some(v.cleanup_state()))
+        } else {
+            ShadowTerminal::render_detach_cleanup(None)
+        };
+        v.process_output(&cleanup);
+
+        assert!(!v.term.mode().contains(TermMode::INSERT));
+        assert!(!v.term.mode().contains(TermMode::LINE_FEED_NEW_LINE));
+        let snap = String::from_utf8(v.serialize_snapshot()).unwrap();
+        assert!(!snap.contains("\x1b[4h"));
+        assert!(!snap.contains("\x1b[20h"));
+    }
+}
+
+// #24 (fatal) & #35 (limiting): Per-cell zerowidth cap, bounded OSC 8/title, and window area cap
+#[test]
+fn test_qa24_and_qa35_bounded_zerowidth_osc_and_dimensions() {
+    // #24a: 32,768 combining acute marks after 'Z' must be capped at MAX_ZEROWIDTH_PER_CELL (16)
+    let mut v = ShadowTerminal::new(8, 4, ScrollbackLimit::Lines(10));
+    let mut flood = String::with_capacity(1 + 32_768 * 2);
+    flood.push('Z');
+    for _ in 0..32_768 {
+        flood.push('\u{0301}');
+    }
+    v.process_output(flood.as_bytes());
+    let zw = v.term.grid()[Line(0)][Column(0)].zerowidth().unwrap();
+    assert_eq!(zw.len(), MAX_ZEROWIDTH_PER_CELL);
+    let snap = v.serialize_snapshot();
+    assert!(snap.len() < 1024, "snapshot must stay compact, got {} B", snap.len());
+
+    // #24b: Bounded OSC 0/2 title (<= 4096 B) and OSC 8 hyperlink (<= 2048 B)
+    let huge_title = format!("\x1b]2;{}\x07", "标".repeat(5000));
+    v.process_output(huge_title.as_bytes());
+    let title = v.stats().title.unwrap();
+    assert!(title.len() <= MAX_TITLE_BYTES);
+
+    let huge_link = format!("\x1b]8;id={};https://example.com/{}\x1b\\X\x1b]8;;\x1b\\", "i".repeat(1000), "p".repeat(5000));
+    v.process_output(huge_link.as_bytes());
+    let link = v.term.grid()[Line(0)][Column(1)].hyperlink().unwrap();
+    assert!(link.id().len() + link.uri().len() <= MAX_HYPERLINK_BYTES);
+
+    // #35: Dimension & cell area upper bounds (65535x65535 must NOT OOM)
+    assert_eq!(MAX_TERM_COLS, 1024);
+    assert_eq!(MAX_TERM_ROWS, 512);
+    assert_eq!(MAX_TERM_CELLS, 262_144);
+
+    let huge_new = ShadowTerminal::new(u16::MAX, u16::MAX, ScrollbackLimit::Lines(10));
+    let hs = huge_new.stats();
+    assert!(hs.cols <= MAX_TERM_COLS);
+    assert!(hs.rows <= MAX_TERM_ROWS);
+    assert!((hs.cols as usize) * (hs.rows as usize) <= MAX_TERM_CELLS);
+
+    let mut st = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(20));
+    st.process_output(b"keep-me\x1b[2;10r");
+    // Hostile resizes rejected with `false` and ZERO state mutation
+    assert!(!st.resize(u16::MAX, u16::MAX));
+    assert!(!st.resize(MAX_TERM_COLS + 1, 24));
+    assert!(!st.resize(80, MAX_TERM_ROWS + 1));
+    assert!(!st.resize(MAX_TERM_COLS, MAX_TERM_ROWS)); // 1024 * 512 = 524,288 > 262,144!
+    assert_eq!(st.stats().cols, 80);
+    assert_eq!(st.stats().rows, 24);
+    assert_eq!(st.sidecar.scroll_region, Some((2, 10)));
+    assert_eq!(line_text(&st, 0), "keep-me");
+
+    // Max valid area (1024 * 256 = 262,144) succeeds!
+    assert!(st.resize(1024, 256));
+    assert_eq!(st.stats().cols, 1024);
+    assert_eq!(st.stats().rows, 256);
 }
 

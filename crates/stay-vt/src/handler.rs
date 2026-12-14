@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid};
-use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
@@ -10,6 +10,7 @@ use alacritty_terminal::vte::ansi::{
     NamedPrivateMode, PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset,
     TabulationClearMode,
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Maximum depth for our per-screen Kitty keyboard mode stack.
 ///
@@ -19,6 +20,32 @@ pub(crate) const KITTY_STACK_MAX_DEPTH: usize = 64;
 
 /// Maximum depth for the sidecar window title stack.
 const TITLE_STACK_MAX_DEPTH: usize = 64;
+
+/// Maximum zero-width/combining codepoints attached to any single terminal cell.
+/// Prevents unbounded per-cell memory & snapshot inflation from adversarial combining floods.
+pub(crate) const MAX_ZEROWIDTH_PER_CELL: usize = 16;
+
+/// Maximum combined UTF-8 byte length of a single OSC 8 hyperlink (`id` + `uri`).
+pub(crate) const MAX_HYPERLINK_BYTES: usize = 2048;
+
+/// Maximum UTF-8 byte length of an OSC 8 hyperlink `id` parameter.
+const MAX_HYPERLINK_ID_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length of an OSC 0/2 window title.
+pub(crate) const MAX_TITLE_BYTES: usize = 4096;
+
+/// Truncate a string at a valid UTF-8 character boundary so its length is `<= max_bytes`.
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
 
 /// Thread-safe collector capturing `Event::PtyWrite` responses emitted by `Term`.
 #[derive(Clone, Default)]
@@ -129,6 +156,8 @@ pub(crate) struct SidecarState {
     pub(crate) kitty_alt: KittyKeyboardState,
     /// XTerm `modifyOtherKeys` (`CSI > 4 ; m`) state.
     pub(crate) modify_other_keys: ModifyOtherKeys,
+    /// Active graphic charset slot (`SI` -> `G0`, `SO` -> `G1`).
+    pub(crate) active_charset: CharsetIndex,
     /// Current window title (`OSC 0` / `OSC 2`).
     pub(crate) title: Option<String>,
     /// Saved window title stack (`CSI 22 t` / `CSI 23 t`).
@@ -151,6 +180,7 @@ impl Default for SidecarState {
             kitty_primary: KittyKeyboardState::default(),
             kitty_alt: KittyKeyboardState::default(),
             modify_other_keys: ModifyOtherKeys::Reset,
+            active_charset: CharsetIndex::G0,
             title: None,
             title_stack: Vec::new(),
             cursor_style_explicit: false,
@@ -198,7 +228,11 @@ impl<'a> ShadowHandler<'a> {
         sidecar: &'a mut SidecarState,
         collector: &'a EventCollector,
     ) -> Self {
-        Self { term, sidecar, collector }
+        Self {
+            term,
+            sidecar,
+            collector,
+        }
     }
 
     fn sync_term_kitty_after_swap(&mut self) {
@@ -249,8 +283,9 @@ impl<'a> ShadowHandler<'a> {
 impl Handler for ShadowHandler<'_> {
     #[inline]
     fn set_title(&mut self, title: Option<String>) {
-        self.sidecar.title.clone_from(&title);
-        Handler::set_title(self.term, title);
+        let bounded = title.map(|t| truncate_utf8(t, MAX_TITLE_BYTES));
+        self.sidecar.title.clone_from(&bounded);
+        Handler::set_title(self.term, bounded);
     }
 
     #[inline]
@@ -267,6 +302,24 @@ impl Handler for ShadowHandler<'_> {
 
     #[inline]
     fn input(&mut self, c: char) {
+        if c.width() == Some(0) {
+            let grid = self.term.grid();
+            let mut column = grid.cursor.point.column;
+            if !grid.cursor.input_needs_wrap {
+                column.0 = column.saturating_sub(1);
+            }
+            let line = grid.cursor.point.line;
+            if grid[line][column].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                column.0 = column.saturating_sub(1);
+            }
+            if grid[line][column]
+                .zerowidth()
+                .map_or(0, <[char]>::len)
+                >= MAX_ZEROWIDTH_PER_CELL
+            {
+                return;
+            }
+        }
         Handler::input(self.term, c);
     }
 
@@ -647,6 +700,7 @@ impl Handler for ShadowHandler<'_> {
 
     #[inline]
     fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.sidecar.active_charset = index;
         Handler::set_active_charset(self.term, index);
     }
 
@@ -712,18 +766,29 @@ impl Handler for ShadowHandler<'_> {
 
     #[inline]
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
-        Handler::set_hyperlink(self.term, hyperlink);
+        let bounded = hyperlink.map(|link| {
+            let id = link.id.map(|s| truncate_utf8(s, MAX_HYPERLINK_ID_BYTES));
+            let id_len = id.as_ref().map_or(0, String::len);
+            let max_uri = MAX_HYPERLINK_BYTES.saturating_sub(id_len);
+            let uri = truncate_utf8(link.uri, max_uri);
+            Hyperlink { id, uri }
+        });
+        Handler::set_hyperlink(self.term, bounded);
     }
 
     #[inline]
-    fn set_mouse_cursor_icon(&mut self, icon: alacritty_terminal::vte::ansi::cursor_icon::CursorIcon) {
+    fn set_mouse_cursor_icon(
+        &mut self,
+        icon: alacritty_terminal::vte::ansi::cursor_icon::CursorIcon,
+    ) {
         Handler::set_mouse_cursor_icon(self.term, icon);
     }
 
     fn report_keyboard_mode(&mut self) {
         let in_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let bits = self.sidecar.active_kitty(in_alt).current.bits();
-        self.collector.push_bytes(format!("\x1b[?{bits}u").into_bytes());
+        self.collector
+            .push_bytes(format!("\x1b[?{bits}u").into_bytes());
     }
 
     fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
@@ -764,7 +829,8 @@ impl Handler for ShadowHandler<'_> {
             ModifyOtherKeys::EnableExceptWellDefined => 1u8,
             ModifyOtherKeys::EnableAll => 2u8,
         };
-        self.collector.push_bytes(format!("\x1b[>4;{level}m").into_bytes());
+        self.collector
+            .push_bytes(format!("\x1b[>4;{level}m").into_bytes());
     }
 
     #[inline]

@@ -7,3 +7,4 @@ description = "Headless shadow terminal engine, mode sidecar, and lossless ANSI 
 
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
+unicode-width = "0.2"

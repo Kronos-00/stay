@@ -1,9 +1,16 @@
-//! Black-box integration test verifying the exact locked Architecture Blueprint v2 §3 public API.
+//! Black-box integration test verifying the exact locked Architecture Blueprint v3 §3 & §5.1 public API.
 
-use stay_vt::{DetachCleanupState, ScrollbackLimit, ShadowStats, ShadowTerminal, TermSize};
+use stay_vt::{
+    DetachCleanupState, ScrollbackLimit, ShadowStats, ShadowTerminal, TermSize, MAX_TERM_CELLS,
+    MAX_TERM_COLS, MAX_TERM_ROWS,
+};
 
 #[test]
 fn public_api_contract_smoke() {
+    assert_eq!(MAX_TERM_COLS, 1024);
+    assert_eq!(MAX_TERM_ROWS, 512);
+    assert_eq!(MAX_TERM_CELLS, 262_144);
+
     let size = TermSize { cols: 80, rows: 24 };
     assert_eq!(size.cols, 80);
     assert_eq!(size.rows, 24);
@@ -14,6 +21,7 @@ fn public_api_contract_smoke() {
 
     assert!(!term.kitty_keyboard_active());
     assert!(!term.resize(0, 0));
+    assert!(!term.resize(u16::MAX, u16::MAX));
     assert!(term.resize(100, 30));
 
     let stats: ShadowStats = term.stats();
@@ -30,6 +38,7 @@ fn public_api_contract_smoke() {
     let state: DetachCleanupState = term.cleanup_state();
     assert!(!state.alt_screen);
     assert!(!state.mouse_active);
+    assert_eq!(state.primary_kitty_keyboard_depth, 0);
 
     let cleanup_known = ShadowTerminal::render_detach_cleanup(Some(state));
     let cleanup_unknown = ShadowTerminal::render_detach_cleanup(None);

@@ -5,6 +5,7 @@
 
 mod cleanup;
 mod handler;
+mod parser;
 mod snapshot;
 
 #[cfg(test)]
@@ -18,14 +19,22 @@ use alacritty_terminal::vte::ansi::{ModifyOtherKeys, Processor, StdSyncHandler};
 
 pub use crate::cleanup::DetachCleanupState;
 use crate::handler::{EventCollector, ShadowHandler, SidecarState};
+use crate::parser::PendingParserBuffer;
+
+/// Hard upper bound on terminal width (columns) to prevent OOM allocations from hostile resizes.
+pub const MAX_TERM_COLS: u16 = 1024;
+
+/// Hard upper bound on terminal height (visible rows) to prevent OOM allocations.
+pub const MAX_TERM_ROWS: u16 = 512;
+
+/// Hard upper bound on visible grid area (`cols * rows`) to bound per-session memory.
+pub const MAX_TERM_CELLS: usize = 262_144;
 
 /// Hard upper bound on scrollback line count to guarantee bounded memory even for huge budgets.
 const MAX_SCROLLBACK_LINES: usize = 500_000;
 
-/// Maximum permitted terminal dimensions and total viewport cell count (Architecture v3).
-pub const MAX_TERM_COLS: u16 = 1024;
-pub const MAX_TERM_ROWS: u16 = 512;
-pub const MAX_TERM_CELLS: usize = 262_144;
+/// Hard upper bound on raw bytes buffered inside a single unclosed `?2026h` sync frame (1 MiB).
+const MAX_SYNC_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Estimated bytes per scrollback row (`Cell` = 24 B + row metadata overhead).
 const BYTES_PER_CELL: usize = 24;
@@ -84,13 +93,14 @@ impl Dimensions for TermDimensions {
 }
 
 #[inline]
-fn clamp_cols(cols: u16) -> u16 {
-    cols.max(MIN_COLUMNS as u16)
-}
-
-#[inline]
-fn clamp_rows(rows: u16) -> u16 {
-    rows.max(MIN_SCREEN_LINES as u16)
+fn clamp_new_dimensions(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = cols.clamp(MIN_COLUMNS as u16, MAX_TERM_COLS);
+    let mut rows = rows.clamp(MIN_SCREEN_LINES as u16, MAX_TERM_ROWS);
+    if (cols as usize).saturating_mul(rows as usize) > MAX_TERM_CELLS {
+        rows = (MAX_TERM_CELLS / (cols as usize))
+            .clamp(MIN_SCREEN_LINES, MAX_TERM_ROWS as usize) as u16;
+    }
+    (cols, rows)
 }
 
 fn compute_scrollback_lines(limit: ScrollbackLimit, cols: u16) -> usize {
@@ -114,6 +124,18 @@ fn make_term_config(scrolling_history: usize) -> Config {
     }
 }
 
+/// Heuristic check: could `bytes` (possibly combined with `pending_parser` tail) trigger `?2026`?
+fn might_touch_sync_update(bytes: &[u8], pending_parser: &PendingParserBuffer) -> bool {
+    if !pending_parser.is_empty() {
+        let tail = pending_parser.as_bytes();
+        // Could be a partial `\x1b[?2026` CSI sequence waiting for remaining digits + `h`/`l`.
+        if tail.starts_with(b"\x1b") || tail.starts_with(b"\x9b") {
+            return true;
+        }
+    }
+    bytes.windows(4).any(|w| w == b"2026")
+}
+
 /// Headless shadow terminal tracking full primary+alternate screen contents, bounded scrollback,
 /// and all terminal modes for lossless ANSI snapshot serialization on client reconnect.
 pub struct ShadowTerminal {
@@ -121,6 +143,8 @@ pub struct ShadowTerminal {
     processor: Processor<StdSyncHandler>,
     sidecar: SidecarState,
     collector: EventCollector,
+    pending_parser: PendingParserBuffer,
+    sync_buffer: Vec<u8>,
     scrollback: ScrollbackLimit,
     max_history_lines: usize,
     cols: u16,
@@ -130,11 +154,11 @@ pub struct ShadowTerminal {
 impl ShadowTerminal {
     /// Create a new headless shadow terminal.
     ///
-    /// Clamps `cols < 2 -> 2` and `rows < 1 -> 1` so `alacritty_terminal` invariants are always
-    /// upheld even if the caller passes degenerate `0x0` or `1x1` dimensions.
+    /// Clamps `cols` into `2..=MAX_TERM_COLS`, `rows` into `1..=MAX_TERM_ROWS`, and ensures
+    /// `cols * rows <= MAX_TERM_CELLS` so both degenerate `0x0`/`1x1` and hostile huge sizes
+    /// are always safely bounded.
     pub fn new(cols: u16, rows: u16, scrollback: ScrollbackLimit) -> Self {
-        let cols = clamp_cols(cols);
-        let rows = clamp_rows(rows);
+        let (cols, rows) = clamp_new_dimensions(cols, rows);
         let max_history_lines = compute_scrollback_lines(scrollback, cols);
 
         let collector = EventCollector::new();
@@ -149,6 +173,8 @@ impl ShadowTerminal {
             processor: Processor::new(),
             sidecar: SidecarState::default(),
             collector,
+            pending_parser: PendingParserBuffer::default(),
+            sync_buffer: Vec::new(),
             scrollback,
             max_history_lines,
             cols,
@@ -156,14 +182,26 @@ impl ShadowTerminal {
         }
     }
 
+    /// Flush the currently active `?2026` Synchronized Output buffer into `Term` and update
+    /// `pending_parser` with the flushed bytes.
+    fn force_stop_sync(&mut self) {
+        {
+            let mut handler =
+                ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+            self.processor.stop_sync(&mut handler);
+        }
+        let flushed = std::mem::take(&mut self.sync_buffer);
+        self.pending_parser.feed_slice(&flushed);
+        self.sidecar.sync_output = self.processor.sync_timeout().sync_timeout().is_some();
+    }
+
     /// Flush any expired `?2026` Synchronized Output buffer so stale unclosed BSU frames never
     /// wedge snapshot serialization or subsequent output processing.
     fn flush_expired_sync(&mut self) {
         if let Some(deadline) = self.processor.sync_timeout().sync_timeout() {
             if Instant::now() >= deadline {
-                let mut handler =
-                    ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
-                self.processor.stop_sync(&mut handler);
+                self.force_stop_sync();
+                return;
             }
         }
         self.sidecar.sync_output = self.processor.sync_timeout().sync_timeout().is_some();
@@ -177,15 +215,56 @@ impl ShadowTerminal {
     pub fn process_output(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.flush_expired_sync();
 
-        {
-            let mut handler =
-                ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
-            self.processor.advance(&mut handler, bytes);
+        let in_sync = self.processor.sync_timeout().sync_timeout().is_some();
+        if !in_sync && !might_touch_sync_update(bytes, &self.pending_parser) {
+            // Fast path: bulk advance without per-byte sync state inspection.
+            {
+                let mut handler =
+                    ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+                self.processor.advance(&mut handler, bytes);
+            }
+            self.pending_parser.feed_slice(bytes);
+        } else {
+            // Sync-aware byte-accurate path: keeps `sync_buffer` and `pending_parser` 100%
+            // synchronized with `vte::ansi::Processor`'s exact BSU/ESU transitions.
+            for &b in bytes {
+                let was_sync = self.processor.sync_timeout().sync_timeout().is_some();
+                {
+                    let mut handler =
+                        ShadowHandler::new(&mut self.term, &mut self.sidecar, &self.collector);
+                    self.processor.advance(&mut handler, std::slice::from_ref(&b));
+                }
+                let now_sync = self.processor.sync_timeout().sync_timeout().is_some();
+
+                match (was_sync, now_sync) {
+                    (false, false) => {
+                        self.pending_parser.push_byte(b);
+                    }
+                    (false, true) => {
+                        // Byte `b` completed `\x1b[?2026h` -> CSI finished, parser is in Ground.
+                        self.pending_parser.push_byte(b);
+                        self.sync_buffer.clear();
+                    }
+                    (true, true) => {
+                        // Byte buffered inside active `?2026h` frame.
+                        self.sync_buffer.push(b);
+                        if self.sync_buffer.len() >= MAX_SYNC_BUFFER_BYTES {
+                            // Bound unclosed sync frame memory to 1 MiB by flushing cleanly.
+                            self.force_stop_sync();
+                        }
+                    }
+                    (true, false) => {
+                        // Sync frame just terminated (`\x1b[?2026l` or vte buffer cap):
+                        // replay flushed sync bytes + `b` through pending_parser.
+                        let mut flushed = std::mem::take(&mut self.sync_buffer);
+                        flushed.push(b);
+                        self.pending_parser.feed_slice(&flushed);
+                    }
+                }
+            }
         }
 
-        // Re-check in case a long-running advance crossed an already-expired deadline, and
-        // reconcile sidecar.sync_output with Processor's authoritative sync state (handles
-        // back-to-back `\x1b[?2026l\x1b[?2026h` transitions inside vte::ansi::Processor).
+        // Re-check in case processing crossed an already-expired sync deadline.
         self.flush_expired_sync();
 
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -197,7 +276,8 @@ impl ShadowTerminal {
 
     /// Resize the shadow terminal to `(cols, rows)`.
     ///
-    /// - Returns `false` as a safe no-op if `cols == 0 || rows == 0` (0x0 guard, never panics)
+    /// - Returns `false` as a safe no-op without mutating state or allocating memory if
+    ///   `cols == 0 || rows == 0 || cols > MAX_TERM_COLS || rows > MAX_TERM_ROWS || cols * rows > MAX_TERM_CELLS`,
     ///   or if the clamped dimensions equal the current dimensions.
     /// - Clamps `cols == 1 -> 2`.
     /// - Recalculates and updates Primary scrollback capacity when configured with
@@ -212,8 +292,7 @@ impl ShadowTerminal {
             return false;
         }
 
-        let cols = clamp_cols(cols);
-        let rows = clamp_rows(rows);
+        let cols = cols.max(MIN_COLUMNS as u16);
 
         if cols == self.cols && rows == self.rows {
             return false;
@@ -239,7 +318,6 @@ impl ShadowTerminal {
             // `Term::set_options` updates `inactive_grid` when in Alt Screen and `grid` when on
             // Primary, ensuring Primary scrollback capacity is always updated accurately.
             self.term.set_options(make_term_config(new_max));
-            // Drain any non-PtyWrite side-effect events (EventCollector ignores Title/ResetTitle).
             let _ = self.collector.drain();
         }
 
@@ -256,13 +334,19 @@ impl ShadowTerminal {
     }
 
     /// Serialize complete terminal state (Primary scrollback + Primary screen + optional Alternate
-    /// screen + all tracked terminal modes, cursor, and active brush) into a lossless ANSI stream.
+    /// screen + saved DECSC slot + all tracked terminal modes, charsets, cursor, pending wrap,
+    /// active brush, and live continuation tail) into a lossless ANSI stream.
     ///
     /// Flushes any expired `?2026` synchronized update before snapshotting and leaves internal
     /// terminal state completely unchanged.
     pub fn serialize_snapshot(&mut self) -> Vec<u8> {
         self.flush_expired_sync();
-        snapshot::serialize_snapshot(&mut self.term, &mut self.sidecar)
+        snapshot::serialize_snapshot(
+            &mut self.term,
+            &mut self.sidecar,
+            &self.sync_buffer,
+            self.pending_parser.as_bytes(),
+        )
     }
 
     /// Returns `true` if the Kitty Keyboard Protocol currently has non-zero flags active on the
@@ -286,7 +370,7 @@ impl ShadowTerminal {
             alt_screen: in_alt,
             has_scroll_region: self.sidecar.scroll_region.is_some(),
             kitty_keyboard_depth: self.sidecar.active_kitty(in_alt).detach_pop_depth(),
-            primary_kitty_keyboard_depth: self.sidecar.active_kitty(false).detach_pop_depth(),
+            primary_kitty_keyboard_depth: self.sidecar.kitty_primary.detach_pop_depth(),
             mouse_active,
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             focus_events: mode.contains(TermMode::FOCUS_IN_OUT),

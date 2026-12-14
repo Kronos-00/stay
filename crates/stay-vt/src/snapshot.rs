@@ -1,15 +1,17 @@
 use std::fmt::Write as _;
 
-use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::grid::{Charsets, Cursor, Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    Color, CursorShape, CursorStyle, Handler, KeyboardModes, KeyboardModesApplyBehavior,
-    ModifyOtherKeys, NamedColor,
+    CharsetIndex, Color, CursorShape, CursorStyle, Handler, KeyboardModes,
+    KeyboardModesApplyBehavior, ModifyOtherKeys, NamedColor, StandardCharset,
 };
 
-use crate::handler::{is_default_bg, EventCollector, ExtMouseEncoding, KittyKeyboardState, SidecarState};
+use crate::handler::{
+    is_default_bg, EventCollector, ExtMouseEncoding, KittyKeyboardState, SidecarState,
+};
 
 /// Synchronized reset header emitted at the start of every snapshot (never emits `\x1b[3J`).
 ///
@@ -17,6 +19,13 @@ use crate::handler::{is_default_bg, EventCollector, ExtMouseEncoding, KittyKeybo
 /// `ED 2` (`clear_viewport`) pushes a phantom blank line into scrollback even on an empty grid,
 /// whereas `CUP(1,1) + ED(0)` clears the full visible viewport in place across all terminals.
 const SNAPSHOT_HEADER: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[?6l\x1b[?7h\x1b[H\x1b[J";
+
+/// Neutralize OSC 8, IRM, LNM, and G0..G3 graphic charsets before painting grid cells.
+const NEUTRALIZE_CHARSET_AND_MODES: &[u8] =
+    b"\x1b]8;;\x1b\\\x1b[4l\x1b[20l\x1b(B\x1b)B\x1b*B\x1b+B\x0f";
+
+/// Reset pen SGR, OSC 8 hyperlink, and G0..G3 charsets back to clean ASCII defaults.
+const RESET_PEN_AND_CHARSETS: &[u8] = b"\x1b[0m\x1b]8;;\x1b\\\x1b(B\x1b)B\x1b*B\x1b+B\x0f";
 
 /// Subset of `Flags` that map to SGR style parameters.
 const STYLE_FLAGS_MASK: Flags = Flags::BOLD
@@ -400,6 +409,114 @@ fn emit_cell_content(cell: &Cell, pen: &mut PenState, out: &mut Vec<u8>) {
     }
 }
 
+/// Emit `cursor.template` SGR & OSC 8 brush starting from a reset pen.
+fn emit_template_brush(template: &Cell, out: &mut Vec<u8>) {
+    let style = CellStyle::from_cell(template);
+    if !style.is_default() {
+        emit_sgr_diff(&CellStyle::default(), &style, out);
+    }
+    if let Some(link) = template.hyperlink() {
+        emit_osc8_open(&link, out);
+    }
+}
+
+/// Emit G0..G3 charset designations assuming G0..G3 were previously reset to `Ascii`.
+fn emit_charset_designations(charsets: &Charsets, out: &mut Vec<u8>) {
+    if charsets[CharsetIndex::G0] == StandardCharset::SpecialCharacterAndLineDrawing {
+        out.extend_from_slice(b"\x1b(0");
+    }
+    if charsets[CharsetIndex::G1] == StandardCharset::SpecialCharacterAndLineDrawing {
+        out.extend_from_slice(b"\x1b)0");
+    }
+    if charsets[CharsetIndex::G2] == StandardCharset::SpecialCharacterAndLineDrawing {
+        out.extend_from_slice(b"\x1b*0");
+    }
+    if charsets[CharsetIndex::G3] == StandardCharset::SpecialCharacterAndLineDrawing {
+        out.extend_from_slice(b"\x1b+0");
+    }
+}
+
+/// Emit active charset invocation (`SI` / `SO`) assuming `G0` is currently invoked.
+fn emit_active_charset(active: CharsetIndex, out: &mut Vec<u8>) {
+    match active {
+        CharsetIndex::G0 => {}
+        CharsetIndex::G1 => out.push(0x0e), // SO
+        CharsetIndex::G2 | CharsetIndex::G3 => {}
+    }
+}
+
+/// Position cursor to `cursor.point` and, when `cursor.input_needs_wrap` is set on the last
+/// column (and that cell does not carry `WRAPLINE`), re-emit the last column cell (or wide
+/// character starting at `cols - 2`) with its exact style so the outer terminal enters the
+/// deferred pending-wrap state (`input_needs_wrap = true`) without scrolling.
+///
+/// Precondition: current charset is ASCII G0 and current pen is reset (default SGR, no OSC 8).
+/// Postcondition: current pen is reset (default SGR, no OSC 8) and cursor is positioned with
+/// exact `point` & `input_needs_wrap`.
+fn emit_cursor_and_pending_wrap(
+    grid: &Grid<Cell>,
+    cursor: &Cursor<Cell>,
+    origin_mode: bool,
+    scroll_top_0: usize,
+    out: &mut Vec<u8>,
+) {
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    let line_0 = (cursor.point.line.0.max(0) as usize).min(rows.saturating_sub(1));
+    let col_0 = cursor.point.column.0.min(cols.saturating_sub(1));
+
+    let cup_row = if origin_mode {
+        line_0.saturating_sub(scroll_top_0) + 1
+    } else {
+        line_0 + 1
+    };
+
+    let row = &grid[Line(line_0 as i32)];
+    let can_restore_pending_wrap = cursor.input_needs_wrap
+        && col_0 + 1 == cols
+        && !row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+
+    let mut cup_buf = String::with_capacity(20);
+    if can_restore_pending_wrap {
+        let last_cell = &row[Column(cols - 1)];
+        let mut pen = PenState::default();
+        if last_cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && cols >= 2
+            && row[Column(cols - 2)].flags.contains(Flags::WIDE_CHAR)
+        {
+            // Wide character spans (cols - 2, cols - 1); re-emitting from cols - 2 sets
+            // cursor at cols - 1 with `input_needs_wrap = true` and zero scroll.
+            let _ = write!(cup_buf, "\x1b[{cup_row};{}H", cols - 1);
+            out.extend_from_slice(cup_buf.as_bytes());
+            emit_cell_content(&row[Column(cols - 2)], &mut pen, out);
+        } else {
+            let _ = write!(cup_buf, "\x1b[{cup_row};{cols}H");
+            out.extend_from_slice(cup_buf.as_bytes());
+            emit_cell_content(last_cell, &mut pen, out);
+        }
+        // Resetting SGR/OSC 8 does NOT clear `input_needs_wrap`.
+        pen.close_hyperlink(out);
+        pen.reset_style(out);
+    } else {
+        let _ = write!(cup_buf, "\x1b[{cup_row};{}H", col_0 + 1);
+        out.extend_from_slice(cup_buf.as_bytes());
+    }
+}
+
+/// Restore the active screen's `DECSC`/`DECRC` saved cursor slot (`grid.saved_cursor`) via `\x1b7`.
+///
+/// Precondition: `DECSTBM` is full screen, `DECOM` is off, `DECAWM` is on (`?7h`), and pen &
+/// charsets are reset to default ASCII G0.
+/// Postcondition: pen & charsets are reset to default ASCII G0.
+fn emit_saved_cursor_slot(grid: &Grid<Cell>, out: &mut Vec<u8>) {
+    let saved = &grid.saved_cursor;
+    emit_cursor_and_pending_wrap(grid, saved, false, 0, out);
+    emit_charset_designations(&saved.charsets, out);
+    emit_template_brush(&saved.template, out);
+    out.extend_from_slice(b"\x1b7");
+    out.extend_from_slice(RESET_PEN_AND_CHARSETS);
+}
+
 /// Emit Primary scrollback + Primary screen rows so that:
 /// - When `H > 0`: exactly `H` history rows are pushed into the outer terminal's native
 ///   scrollback buffer and rows `0..R` align 1:1 with outer viewport rows `1..=R`.
@@ -492,30 +609,48 @@ fn emit_primary_grid(grid: &Grid<Cell>, out: &mut Vec<u8>) {
 }
 
 /// Emit Alternate Screen rows `0..R` using explicit `CUP` positioning (never `\r\n`),
+/// preserving `WRAPLINE` on rows `r < R - 1` via natural DECAWM wrap without scrolling, and
 /// guarding the bottom-right cell `(R-1, C-1)` with temporary `\x1b[?7l` to prevent scrolling.
 fn emit_alt_grid(grid: &Grid<Cell>, out: &mut Vec<u8>) {
     let rows = grid.screen_lines();
     let cols = grid.columns();
     let mut pen = PenState::default();
     let mut cup_buf = String::with_capacity(16);
+    let mut pending_wrap = false;
 
     for r in 0..rows {
+        let is_bottom_row = r + 1 == rows;
         let row = &grid[Line(r as i32)];
-        let end_col = if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+        let last_cell = &row[Column(cols - 1)];
+        let has_wrap = !is_bottom_row && last_cell.flags.contains(Flags::WRAPLINE);
+        let skip_leading_spacer = has_wrap
+            && last_cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            && grid[Line((r + 1) as i32)][Column(0)]
+                .flags
+                .contains(Flags::WIDE_CHAR);
+
+        let end_col = if skip_leading_spacer {
+            cols - 1
+        } else if has_wrap || (is_bottom_row && last_cell.flags.contains(Flags::WRAPLINE)) {
             cols
         } else {
-            trimmed_row_len(row, cols)
+            let trimmed = trimmed_row_len(row, cols);
+            if pending_wrap {
+                trimmed.max(1)
+            } else {
+                trimmed
+            }
         };
 
-        if end_col == 0 {
+        if end_col == 0 && !pending_wrap {
             continue;
         }
 
-        cup_buf.clear();
-        let _ = write!(cup_buf, "\x1b[{};1H", r + 1);
-        out.extend_from_slice(cup_buf.as_bytes());
-
-        let is_bottom_row = r + 1 == rows;
+        if !pending_wrap {
+            cup_buf.clear();
+            let _ = write!(cup_buf, "\x1b[{};1H", r + 1);
+            out.extend_from_slice(cup_buf.as_bytes());
+        }
 
         for col in 0..end_col {
             let cell = &row[Column(col)];
@@ -542,7 +677,12 @@ fn emit_alt_grid(grid: &Grid<Cell>, out: &mut Vec<u8>) {
             emit_cell_content(cell, &mut pen, out);
         }
 
-        pen.close_hyperlink(out);
+        if has_wrap {
+            pending_wrap = true;
+        } else {
+            pending_wrap = false;
+            pen.close_hyperlink(out);
+        }
     }
 
     pen.close_hyperlink(out);
@@ -577,25 +717,34 @@ fn cursor_style_to_decscusr(style: CursorStyle) -> u8 {
 }
 
 /// Serialize full terminal state (Primary Scrollback + Primary Screen + optional Alt Screen +
-/// all tracked terminal modes, cursor, and active brush) into a lossless ANSI byte stream.
+/// saved DECSC slot + all tracked terminal modes, charsets, cursor, pending wrap, active brush,
+/// and live continuation bytes for unclosed `?2026h` sync frames or incomplete parser sequences)
+/// into a lossless ANSI byte stream.
 ///
 /// Guarantees that internal `term` and `sidecar` state is 100% unchanged upon return.
 pub(crate) fn serialize_snapshot(
     term: &mut Term<EventCollector>,
     sidecar: &mut SidecarState,
+    sync_buffer: &[u8],
+    pending_parser_tail: &[u8],
 ) -> Vec<u8> {
     let in_alt = term.mode().contains(TermMode::ALT_SCREEN);
     let sync_output = sidecar.sync_output;
 
-    let estimated_cap = (term.screen_lines() + sidecar.saved_primary_history_lines.max(term.grid().history_size()))
-        .saturating_mul(term.columns().min(160))
-        .clamp(1024, 2 * 1024 * 1024);
+    let estimated_cap = (term.screen_lines()
+        + sidecar
+            .saved_primary_history_lines
+            .max(term.grid().history_size()))
+    .saturating_mul(term.columns().min(160))
+    .saturating_add(sync_buffer.len())
+    .saturating_add(pending_parser_tail.len())
+    .clamp(1024, 2 * 1024 * 1024);
     let mut out = Vec::with_capacity(estimated_cap);
 
     // 1. Synchronized reset header (explicitly no `\x1b[3J`).
     out.extend_from_slice(SNAPSHOT_HEADER);
-    // Ensure any stale hyperlink / IRM / LNM state on the outer terminal is neutral during replay.
-    out.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[4l\x1b[20l");
+    // Neutralize any stale hyperlink / IRM / LNM / DEC graphic charset on the outer terminal.
+    out.extend_from_slice(NEUTRALIZE_CHARSET_AND_MODES);
 
     // 2. Primary Scrollback + Primary Screen (and Alt Screen if active).
     if in_alt {
@@ -608,58 +757,69 @@ pub(crate) fn serialize_snapshot(
         sidecar.saved_primary_history_lines = term.grid().history_size();
         emit_primary_grid(term.grid(), &mut out);
 
-        // Position Primary cursor so `?1049h` saves the exact Primary cursor location.
-        let prim_cur = term.grid().cursor.point;
-        let prim_r = prim_cur.line.0.max(0) as usize + 1;
-        let prim_c = prim_cur.column.0 + 1;
-        let mut buf = String::with_capacity(24);
-        let _ = write!(buf, "\x1b[{prim_r};{prim_c}H");
-        out.extend_from_slice(buf.as_bytes());
-
-        // Restore Primary screen's Kitty keyboard stack before entering Alt Screen so it survives
-        // a subsequent `?1049l` return to Primary.
+        // Restore Primary cursor position & pending-wrap, Kitty stack, G0..G3 charsets, and
+        // Primary `cursor.template` SGR/OSC8 BEFORE `\x1b[?1049h` so exiting Alt Screen later
+        // restores Primary's exact cursor, brush, charsets, and Kitty stack.
+        let prim_grid = term.grid();
+        emit_cursor_and_pending_wrap(prim_grid, &prim_grid.cursor, false, 0, &mut out);
         emit_kitty_keyboard_state(&sidecar.kitty_primary, &mut out);
+        emit_charset_designations(&prim_grid.cursor.charsets, &mut out);
+        emit_template_brush(&prim_grid.cursor.template, &mut out);
 
         // Swap back to Alt and restore the cloned Alt grid verbatim.
         term.swap_alt();
         *term.grid_mut() = saved_alt_grid;
-        Handler::set_keyboard_mode(term, sidecar.kitty_alt.current, KeyboardModesApplyBehavior::Replace);
+        Handler::set_keyboard_mode(
+            term,
+            sidecar.kitty_alt.current,
+            KeyboardModesApplyBehavior::Replace,
+        );
 
-        // Enter Alt Screen on the outer terminal and paint Alt cells via explicit CUP.
+        // Enter Alt Screen on the outer terminal, neutralize pen & charsets so Primary's
+        // template/charsets cannot bleed into Alt grid painting, then paint Alt via explicit CUP.
         out.extend_from_slice(b"\x1b[?1049h");
+        out.extend_from_slice(RESET_PEN_AND_CHARSETS);
+        out.extend_from_slice(b"\x1b[?7h");
         emit_alt_grid(term.grid(), &mut out);
+        // Re-enable `?7h` in case `emit_alt_grid` disabled it for the bottom-right corner cell.
+        out.extend_from_slice(b"\x1b[?7h");
     } else {
         sidecar.saved_primary_history_lines = term.grid().history_size();
         emit_primary_grid(term.grid(), &mut out);
     }
 
-    // 3. Strict control-mode restoration order:
-    //    DECSTBM -> DECOM -> DECAWM -> DECSCUSR -> CUP -> ?25 -> input/mouse/paste/focus/kitty/
-    //    modifyOtherKeys/title -> IRM/LNM -> cursor.template SGR & OSC 8 -> ?2026l (+ ?2026h if open).
+    // 3. Restore active screen's DECSC saved cursor slot (`grid.saved_cursor`) while DECSTBM is
+    //    full screen, DECOM is off, DECAWM is on, and charsets/pen are reset.
+    emit_saved_cursor_slot(term.grid(), &mut out);
+
+    // 4. Strict control-mode restoration order:
+    //    DECSTBM -> DECOM -> DECAWM -> DECSCUSR -> CUP (+ pending wrap) -> ?25 -> IRM/LNM ->
+    //    DECCKM/DECKPAM/Mouse/Paste/Focus/Kitty/modifyOtherKeys/Title -> G0..G3 & active charset ->
+    //    cursor.template SGR & OSC 8 -> ?2026l -> (?2026h + sync_buffer | pending_parser_tail).
     let mode = *term.mode();
     let mut buf = String::with_capacity(32);
 
-    // 3.1 DECSTBM scrolling margins (must precede DECOM & CUP because DECSTBM homes cursor).
+    // 4.1 DECSTBM scrolling margins (must precede DECOM & CUP because DECSTBM homes cursor).
     if let Some((top, bottom)) = sidecar.scroll_region {
         buf.clear();
         let _ = write!(buf, "\x1b[{top};{bottom}r");
         out.extend_from_slice(buf.as_bytes());
     }
 
-    // 3.2 DECOM Origin Mode (must precede CUP so CUP uses scroll-region-relative row).
+    // 4.2 DECOM Origin Mode (must precede CUP so CUP uses scroll-region-relative row).
     let origin_mode = mode.contains(TermMode::ORIGIN);
     if origin_mode {
         out.extend_from_slice(b"\x1b[?6h");
     }
 
-    // 3.3 DECAWM Auto-Wrap (re-enable if needed after bottom-right `?7l` guard, or disable).
+    // 4.3 DECAWM Auto-Wrap.
     if mode.contains(TermMode::LINE_WRAP) {
         out.extend_from_slice(b"\x1b[?7h");
     } else {
         out.extend_from_slice(b"\x1b[?7l");
     }
 
-    // 3.4 DECSCUSR cursor shape & blinking.
+    // 4.4 DECSCUSR cursor shape & blinking.
     let decscusr = if sidecar.cursor_style_explicit {
         cursor_style_to_decscusr(term.cursor_style())
     } else {
@@ -669,26 +829,26 @@ pub(crate) fn serialize_snapshot(
     let _ = write!(buf, "\x1b[{decscusr} q");
     out.extend_from_slice(buf.as_bytes());
 
-    // 3.5 Final CUP cursor positioning (relative to scroll_top if DECOM is active).
-    let cur = term.grid().cursor.point;
-    let cur_line_0 = cur.line.0.max(0) as usize;
-    let cup_row = if origin_mode {
-        let scroll_top_0 = sidecar.scroll_region.map_or(0, |(top, _)| top.saturating_sub(1));
-        cur_line_0.saturating_sub(scroll_top_0) + 1
-    } else {
-        cur_line_0 + 1
-    };
-    let cup_col = cur.column.0 + 1;
-    buf.clear();
-    let _ = write!(buf, "\x1b[{cup_row};{cup_col}H");
-    out.extend_from_slice(buf.as_bytes());
+    // 4.5 Final CUP cursor positioning + deferred pending-wrap (`input_needs_wrap`) restoration.
+    //     None of the subsequent sequences (visibility, modes, charsets, SGR, OSC 8) clear
+    //     `input_needs_wrap`, and no further `CUP` is emitted after this point.
+    let scroll_top_0 = sidecar
+        .scroll_region
+        .map_or(0, |(top, _)| top.saturating_sub(1));
+    emit_cursor_and_pending_wrap(
+        term.grid(),
+        &term.grid().cursor,
+        origin_mode,
+        scroll_top_0,
+        &mut out,
+    );
 
-    // 3.6 Cursor visibility (?25). Header hid cursor with `?25l`.
+    // 4.6 Cursor visibility (?25). Header hid cursor with `?25l`.
     if mode.contains(TermMode::SHOW_CURSOR) {
         out.extend_from_slice(b"\x1b[?25h");
     }
 
-    // 3.7 Public modes (IRM / LNM).
+    // 4.7 Public modes (IRM / LNM).
     if mode.contains(TermMode::INSERT) {
         out.extend_from_slice(b"\x1b[4h");
     }
@@ -696,7 +856,7 @@ pub(crate) fn serialize_snapshot(
         out.extend_from_slice(b"\x1b[20h");
     }
 
-    // 3.8 Keyboard, mouse, paste, focus, Kitty keyboard, modifyOtherKeys, window title.
+    // 4.8 Keyboard, mouse, paste, focus, Kitty keyboard, modifyOtherKeys, window title.
     if mode.contains(TermMode::APP_CURSOR) {
         out.extend_from_slice(b"\x1b[?1h");
     }
@@ -750,23 +910,25 @@ pub(crate) fn serialize_snapshot(
         out.push(0x07);
     }
 
-    // 3.9 Restore active cursor.template brush (SGR + OSC 8) for subsequent live passthrough bytes.
-    let template = &term.grid().cursor.template;
-    let template_style = CellStyle::from_cell(template);
-    if !template_style.is_default() {
-        emit_sgr_diff(&CellStyle::default(), &template_style, &mut out);
-    }
-    if let Some(link) = template.hyperlink() {
-        emit_osc8_open(&link, &mut out);
-    }
+    // 4.9 Restore active screen's G0..G3 graphic charsets and active charset slot (SI / SO).
+    emit_charset_designations(&term.grid().cursor.charsets, &mut out);
+    emit_active_charset(sidecar.active_charset, &mut out);
 
-    // 3.10 Commit synchronized snapshot frame. If the session itself is currently inside a
-    // non-expired unclosed `?2026h` frame, immediately re-open `?2026h` after committing so
-    // both real terminals and round-trip replay apply the snapshot immediately while preserving
-    // the open synchronized update state for the live stream's closing `?2026l`.
+    // 4.10 Restore active cursor.template brush (SGR + OSC 8) for subsequent live passthrough bytes.
+    emit_template_brush(&term.grid().cursor.template, &mut out);
+
+    // 4.11 Commit synchronized snapshot frame, then append live cutover continuation bytes:
+    //      - If inside an unclosed unexpired `?2026h` frame: re-open `\x1b[?2026h` and replay the
+    //        raw buffered bytes received inside that sync frame (never duplicating parser tail).
+    //      - Otherwise, if the committed byte stream ended mid-sequence (incomplete UTF-8 / ESC /
+    //        CSI / OSC / DCS / APC / PM / SOS): append those raw trailing bytes verbatim so the
+    //        very next live byte completes the sequence seamlessly.
     out.extend_from_slice(b"\x1b[?2026l");
     if sync_output {
         out.extend_from_slice(b"\x1b[?2026h");
+        out.extend_from_slice(sync_buffer);
+    } else if !pending_parser_tail.is_empty() {
+        out.extend_from_slice(pending_parser_tail);
     }
 
     out

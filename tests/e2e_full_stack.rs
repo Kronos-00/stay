@@ -21,7 +21,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, Processor, Rgb, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
 use rustix::termios;
 use stay::daemon;
 use stay::proto::{self, Frame, SessionStatus, PROTOCOL_VERSION};
@@ -1236,4 +1236,176 @@ fn e2e_client_sigkill_survival_custom_detach_key_and_none_passthrough() {
     kill_session_cli(rt.path(), "surv");
     kill_session_cli(rt.path(), "kcustom");
     kill_session_cli(rt.path(), "knone");
+}
+
+#[test]
+fn e2e_audit_11_incomplete_csi_and_utf8_across_attach_cutover() {
+    let rt = TestRuntimeDir::new("q11");
+    let p1_done = rt.path().join("p1_done");
+    let go_p2 = rt.path().join("go_p2");
+    let p2_done = rt.path().join("p2_done");
+    let go_p3 = rt.path().join("go_p3");
+
+    // Stage 1 (offline): write `PREFIX_` + incomplete CSI `\x1b[31`
+    // Stage 2 (after reconnect #1): write `mRED\x1b[0m ` + incomplete UTF-8 prefix `\xe4\xbd` (2/3 of '你')
+    // Stage 3 (after reconnect #2): write final UTF-8 byte `\xa0` + `_DONE_11\n`
+    let py = format!(
+        r#"
+import sys, os, time
+out = sys.stdout.buffer
+out.write(b"PREFIX_\x1b[31")
+out.flush()
+open({p1:?}, "w").write("1")
+while not os.path.exists({g2:?}):
+    time.sleep(0.01)
+out.write(b"mRED\x1b[0m \xe4\xbd")
+out.flush()
+open({p2:?}, "w").write("1")
+while not os.path.exists({g3:?}):
+    time.sleep(0.01)
+out.write(b"\xa0_DONE_11\n")
+out.flush()
+time.sleep(30)
+"#,
+        p1 = p1_done.to_str().unwrap(),
+        g2 = go_p2.to_str().unwrap(),
+        p2 = p2_done.to_str().unwrap(),
+        g3 = go_p3.to_str().unwrap(),
+    );
+
+    // Start session and detach immediately so Stage 1 happens offline.
+    let (mut c0, mut m0, _o0) = spawn_stay_pty(
+        80,
+        24,
+        &["--runtime-dir", rt.as_str(), "split", "--", "python3", "-c", &py],
+        &[],
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    m0.write_all(&[0x1c]).unwrap();
+    let _ = drain_pty_until_exit(&mut c0, &mut m0, Duration::from_secs(4));
+
+    let dl1 = Instant::now() + Duration::from_secs(5);
+    while !p1_done.exists() && Instant::now() < dl1 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(p1_done.exists());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Reconnect #1 across incomplete CSI `\x1b[31` -> trigger `mRED\x1b[0m \xe4\xbd` -> verify red RED!
+    let (mut c1, mut m1, _o1) = spawn_stay_pty(80, 24, &["--runtime-dir", rt.as_str(), "split"], &[]);
+    let snap1 = read_pty_until(&mut m1, b"PREFIX_", Duration::from_secs(4));
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&go_p2, b"1").unwrap();
+    let live1 = read_pty_until(&mut m1, b"RED", Duration::from_secs(4));
+
+    let mut outer1 = OuterTerm::new(80, 24, 500);
+    outer1.feed(&snap1);
+    outer1.feed(&live1);
+    let row0 = outer1.row_text(0);
+    assert!(
+        row0.contains("PREFIX_RED") && !row0.contains("mRED"),
+        "incomplete CSI across cutover corrupted output: {row0:?}"
+    );
+    // 'R' is at column 7 ("PREFIX_".len()) and must be Red!
+    let cell_r = &outer1.term.grid()[Line(0)][Column(7)];
+    assert_eq!(cell_r.c, 'R');
+    assert_eq!(cell_r.fg, Color::Named(NamedColor::Red));
+
+    // Wait for incomplete UTF-8 prefix `\xe4\xbd` to settle, then detach and reconnect #2!
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while !p2_done.exists() && Instant::now() < dl2 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(p2_done.exists());
+    std::thread::sleep(Duration::from_millis(80));
+    m1.write_all(&[0x1c]).unwrap();
+    let _ = drain_pty_until_exit(&mut c1, &mut m1, Duration::from_secs(4));
+    wait_until_detached(rt.path(), "split");
+
+    // Reconnect #2 across incomplete UTF-8 `\xe4\xbd` -> trigger final byte `\xa0_DONE_11\n`!
+    let (mut c2, mut m2, _o2) = spawn_stay_pty(80, 24, &["--runtime-dir", rt.as_str(), "split"], &[]);
+    let snap2 = read_pty_until(&mut m2, b"PREFIX_", Duration::from_secs(4));
+    std::thread::sleep(Duration::from_millis(60));
+    fs::write(&go_p3, b"1").unwrap();
+    let live2 = read_pty_until(&mut m2, b"_DONE_11", Duration::from_secs(4));
+
+    let mut outer2 = OuterTerm::new(80, 24, 500);
+    outer2.feed(&snap2);
+    outer2.feed(&live2);
+    let final_row = outer2.row_text(0);
+    assert!(
+        final_row.contains("PREFIX_RED 你_DONE_11"),
+        "incomplete UTF-8 across cutover corrupted output: {final_row:?}"
+    );
+    assert!(!final_row.contains('\u{fffd}'), "replacement char leaked: {final_row:?}");
+
+    m2.write_all(&[0x1c]).unwrap();
+    let _ = drain_pty_until_exit(&mut c2, &mut m2, Duration::from_secs(4));
+    kill_session_cli(rt.path(), "split");
+}
+
+#[test]
+fn e2e_audit_16_unclosed_sync_output_2026_across_reconnect() {
+    let rt = TestRuntimeDir::new("q16");
+    let mid_done = rt.path().join("sync_mid");
+    let go_close = rt.path().join("sync_close");
+
+    // Write `A\x1b[?2026hB` while detached, then `C\x1b[?2026l\nSYNC_DONE_16\n` after reconnect!
+    let py = format!(
+        r#"
+import sys, os, time
+out = sys.stdout.buffer
+out.write(b"A\x1b[?2026hB")
+out.flush()
+open({mid:?}, "w").write("1")
+while not os.path.exists({close:?}):
+    time.sleep(0.01)
+out.write(b"C\x1b[?2026l\nSYNC_DONE_16\n")
+out.flush()
+time.sleep(30)
+"#,
+        mid = mid_done.to_str().unwrap(),
+        close = go_close.to_str().unwrap(),
+    );
+
+    let (mut c0, mut m0, _o0) = spawn_stay_pty(
+        80,
+        24,
+        &["--runtime-dir", rt.as_str(), "sync2026", "--", "python3", "-c", &py],
+        &[],
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    m0.write_all(&[0x1c]).unwrap();
+    let _ = drain_pty_until_exit(&mut c0, &mut m0, Duration::from_secs(4));
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while !mid_done.exists() && Instant::now() < dl {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(mid_done.exists());
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Reconnect while `?2026h` frame is still open and unexpired!
+    let (mut c1, mut m1, _o1) =
+        spawn_stay_pty(80, 24, &["--runtime-dir", rt.as_str(), "sync2026"], &[]);
+    let snap = read_pty_until(&mut m1, b"\x1b[?2026hB", Duration::from_secs(4));
+    // Trigger closing `C\x1b[?2026l`
+    fs::write(&go_close, b"1").unwrap();
+    let live = read_pty_until(&mut m1, b"SYNC_DONE_16", Duration::from_secs(4));
+
+    let mut outer = OuterTerm::new(80, 24, 500);
+    outer.feed(&snap);
+    outer.feed(&live);
+
+    let all = outer.all_lines().join("\n");
+    assert!(
+        outer.row_text(0) == "ABC" || all.contains("ABC"),
+        "expected 'ABC' after closing ?2026h across reconnect, got lines: {:?}",
+        outer.all_lines()
+    );
+    assert!(all.contains("SYNC_DONE_16"));
+
+    m1.write_all(&[0x1c]).unwrap();
+    let _ = drain_pty_until_exit(&mut c1, &mut m1, Duration::from_secs(4));
+    kill_session_cli(rt.path(), "sync2026");
 }

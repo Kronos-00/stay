@@ -453,6 +453,7 @@ name = "stay-vt"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "unicode-width",
 ]
 
 [[package]]
