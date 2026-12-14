@@ -1,0 +1,8 @@
+[package]
+name = "stay-vt"
+version = "0.1.0"
+edition = "2021"
+description = "Headless shadow terminal engine for stay (Phase 2B stub matching Architecture Blueprint v2 Section 3)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
