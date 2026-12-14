@@ -1672,3 +1672,311 @@ fn test_qa78_preserved_alt47_grid_survives_primary_reconnect() {
     assert_eq!(line_text(&replay2, 3), "PRIM_CUR");
 }
 
+// ---------------------------------------------------------------------------
+// 14. Codex QA v3 Final 3 Objections (#112, #113, #114) vs Native alacritty_terminal
+// ---------------------------------------------------------------------------
+
+/// Helper running an identical byte stream through an unwrapped native
+/// `alacritty_terminal::Term<TitleRecorder> + vte::ansi::Processor<StdSyncHandler>`.
+fn run_native_alacritty(
+    cols: usize,
+    rows: usize,
+    chunks: &[&[u8]],
+) -> (alacritty_terminal::Term<NativeTitleListener>, Option<String>) {
+    let listener = NativeTitleListener::default();
+    let dims = NativeDims(cols, rows);
+    let mut term = alacritty_terminal::Term::new(
+        alacritty_terminal::term::Config {
+            kitty_keyboard: true,
+            ..Default::default()
+        },
+        &dims,
+        listener.clone(),
+    );
+    let mut proc = alacritty_terminal::vte::ansi::Processor::<
+        alacritty_terminal::vte::ansi::StdSyncHandler,
+    >::new();
+    for chunk in chunks {
+        proc.advance(&mut term, chunk);
+    }
+    let title = listener.title();
+    (term, title)
+}
+
+#[derive(Clone, Copy)]
+struct NativeDims(usize, usize);
+impl Dimensions for NativeDims {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Default)]
+struct NativeTitleListener {
+    title: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl NativeTitleListener {
+    fn title(&self) -> Option<String> {
+        self.title.lock().unwrap().clone()
+    }
+}
+
+impl alacritty_terminal::event::EventListener for NativeTitleListener {
+    fn send_event(&self, event: alacritty_terminal::event::Event) {
+        match event {
+            alacritty_terminal::event::Event::Title(t) => {
+                *self.title.lock().unwrap() = Some(t);
+            }
+            alacritty_terminal::event::Event::ResetTitle => {
+                *self.title.lock().unwrap() = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Assert `ShadowTerminal` active screen cells + cursor match native `alacritty_terminal::Term` cell-for-cell.
+fn assert_matches_native(
+    shadow: &ShadowTerminal,
+    native: &alacritty_terminal::Term<NativeTitleListener>,
+    label: &str,
+) {
+    let gs = shadow.term.grid();
+    let gn = native.grid();
+    assert_eq!(gs.columns(), gn.columns(), "{label}: cols mismatch vs native");
+    assert_eq!(gs.screen_lines(), gn.screen_lines(), "{label}: rows mismatch vs native");
+    for r in 0..gs.screen_lines() as i32 {
+        for c in 0..gs.columns() {
+            assert_cell_eq(
+                &gs[Line(r)][Column(c)],
+                &gn[Line(r)][Column(c)],
+                &format!("{label} vs native r={r} c={c}"),
+            );
+        }
+    }
+    assert_eq!(
+        gs.cursor.point, gn.cursor.point,
+        "{label}: cursor mismatch vs native"
+    );
+}
+
+// #112 (fatal): ESU (`\x1b[?2026l`) must be forwarded to cancel/terminate truncated sequences
+// inside a sync frame, matching native `alacritty_terminal 0.26.0` cell-for-cell.
+#[test]
+fn test_qa112_esu_cancels_truncated_sequences_matching_native_alacritty() {
+    let cases: &[(&str, &[u8], &[u8], &str, Option<&str>)] = &[
+        (
+            "truncated_csi",
+            b"A\x1b[?2026hB\x1b[31\x1b[?2026l",
+            b"OK",
+            "ABOK",
+            None,
+        ),
+        (
+            "truncated_osc",
+            b"A\x1b[?2026hB\x1b]2;title\x1b[?2026l",
+            b"OK",
+            "ABOK",
+            Some("title"),
+        ),
+        (
+            "truncated_utf8",
+            b"A\x1b[?2026hB\xe4\xb8\x1b[?2026l",
+            b"OK",
+            "AB\u{fffd}OK",
+            None,
+        ),
+        (
+            "truncated_esc_charset",
+            b"A\x1b[?2026hB\x1b(\x1b[?2026l",
+            b"OK",
+            "ABOK",
+            None,
+        ),
+        (
+            "truncated_dcs",
+            b"A\x1b[?2026hB\x1bPignored\x1b[?2026l",
+            b"OK",
+            "ABOK",
+            None,
+        ),
+        (
+            "nested_bsu_then_esu",
+            b"A\x1b[?2026hB\x1b[?2026hC\x1b[?2026l",
+            b"OK",
+            "ABCOK",
+            None,
+        ),
+    ];
+
+    for &(name, prefix, suffix, expected_row0, expected_title) in cases {
+        let (origin, mut replay) =
+            assert_cutover_equiv(20, 4, prefix, suffix, &format!("qa112_{name}"));
+        let (native, native_title) = run_native_alacritty(20, 4, &[prefix, suffix]);
+
+        assert_eq!(line_text(&origin, 0), expected_row0, "qa112_{name} origin text");
+        assert_eq!(line_text(&replay, 0), expected_row0, "qa112_{name} replay text");
+        assert_eq!(origin.stats().title.as_deref(), expected_title, "qa112_{name} origin title");
+        assert_eq!(replay.stats().title.as_deref(), expected_title, "qa112_{name} replay title");
+        assert_eq!(native_title.as_deref(), expected_title, "qa112_{name} native title");
+
+        assert_matches_native(&origin, &native, &format!("qa112_{name}_origin"));
+        assert_matches_native(&replay, &native, &format!("qa112_{name}_replay"));
+
+        // Second snapshot after suffix must also produce identical state
+        let snap2 = replay.serialize_snapshot();
+        let mut replay2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(100));
+        replay2.process_output(&snap2);
+        assert_grids_equal(&origin, &replay2, &format!("qa112_{name}_second_snap"));
+        assert_modes_equal(&origin, &replay2, &format!("qa112_{name}_second_snap"));
+    }
+
+    // Also verify cross-chunk split ESU (`\x1b[?20` | `26l`) cancelling a truncated CSI
+    let mut origin = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+    origin.process_output(b"A\x1b[?2026hB\x1b[31\x1b[?20");
+    origin.process_output(b"26l");
+    let snap = origin.serialize_snapshot();
+    let mut replay = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+    replay.process_output(&snap);
+    origin.process_output(b"OK");
+    replay.process_output(b"OK");
+    let (native, _) =
+        run_native_alacritty(20, 4, &[b"A\x1b[?2026hB\x1b[31\x1b[?20", b"26l", b"OK"]);
+    assert_eq!(line_text(&replay, 0), "ABOK");
+    assert_matches_native(&replay, &native, "qa112_split_esu");
+}
+
+// #113 (fatal): Overlong OSC/DCS/APC/PM/SOS in DiscardOsc/DiscardString/Discard*Esc must emit
+// compact harmless parser tail in snapshot so reconnecting clients ignore remaining payload
+// identically to native `alacritty_terminal 0.26.0` without touching existing title/hyperlinks.
+#[test]
+fn test_qa113_overlong_discard_snapshot_tail_matches_native_alacritty() {
+    let flood_66k = vec![b'x'; 66_000];
+
+    // Helper: set existing title "keep-title", emit `prefix_head + flood_66k + prefix_tail`,
+    // snapshot into fresh `ShadowTerminal` AND fresh native `Term`, feed `suffix` to all three.
+    let check_case = |label: &str,
+                      prefix_head: &[u8],
+                      prefix_tail: &[u8],
+                      suffix: &[u8],
+                      expect_text: &str,
+                      expect_title_preserved: bool| {
+        let mut full_prefix = Vec::with_capacity(64 + flood_66k.len() + prefix_tail.len());
+        full_prefix.extend_from_slice(b"\x1b]2;keep-title\x07");
+        full_prefix.extend_from_slice(prefix_head);
+        full_prefix.extend_from_slice(&flood_66k);
+        full_prefix.extend_from_slice(prefix_tail);
+
+        let mut origin = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+        origin.process_output(&full_prefix);
+
+        let snap = origin.serialize_snapshot();
+        assert!(
+            snap.len() < 1024,
+            "{label}: snapshot during overlong discard must stay compact, got {} B",
+            snap.len()
+        );
+        assert_eq!(snap, origin.serialize_snapshot(), "{label}: snapshot idempotency");
+
+        // Replay into fresh ShadowTerminal
+        let mut replay = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+        replay.process_output(&snap);
+
+        // Replay into fresh native alacritty_terminal::Term
+        let (native_replayed, native_replayed_title) =
+            run_native_alacritty(20, 4, &[&snap, suffix]);
+
+        // Direct native alacritty_terminal::Term baseline
+        let (native_direct, _) = run_native_alacritty(20, 4, &[&full_prefix, suffix]);
+
+        origin.process_output(suffix);
+        replay.process_output(suffix);
+
+        assert_eq!(line_text(&origin, 0), expect_text, "{label} origin text");
+        assert_eq!(line_text(&replay, 0), expect_text, "{label} replay text");
+        assert_matches_native(&origin, &native_direct, &format!("{label}_origin_vs_direct"));
+        assert_matches_native(&replay, &native_direct, &format!("{label}_replay_vs_direct"));
+        assert_matches_native(&replay, &native_replayed, &format!("{label}_replay_vs_native_replayed"));
+
+        if expect_title_preserved {
+            assert_eq!(origin.stats().title.as_deref(), Some("keep-title"), "{label} origin title");
+            assert_eq!(replay.stats().title.as_deref(), Some("keep-title"), "{label} replay title");
+            assert_eq!(
+                native_replayed_title.as_deref(),
+                Some("keep-title"),
+                "{label} native_replayed title"
+            );
+        }
+
+        // Second snapshot matches too
+        let snap2 = replay.serialize_snapshot();
+        let mut replay2 = ShadowTerminal::new(20, 4, ScrollbackLimit::Lines(10));
+        replay2.process_output(&snap2);
+        assert_grids_equal(&origin, &replay2, &format!("{label}_second_snap"));
+    };
+
+    // 1. DiscardOsc + BEL termination
+    check_case("qa113_osc_bel", b"A\x1b]2;", b"", b"TAIL\x07OK", "AOK", true);
+
+    // 2. DiscardOsc + ST (`ESC \`) termination
+    check_case("qa113_osc_st", b"A\x1b]2;", b"", b"TAIL\x1b\\OK", "AOK", true);
+
+    // 3. DiscardOscEsc (cut right after lone ESC) + `\\OK`
+    check_case("qa113_osc_esc_st", b"A\x1b]2;", b"\x1b", b"\\OK", "AOK", true);
+
+    // 4. DiscardOscEsc (cut right after lone ESC) + `[31mOK` -> red OK!
+    check_case("qa113_osc_esc_csi", b"A\x1b]2;", b"\x1b", b"[31mOK", "AOK", true);
+
+    // 5. DiscardString (overlong DCS) + `TAIL\x07MORE\x1b\\OK` (BEL must NOT terminate DiscardString!)
+    check_case(
+        "qa113_dcs_bel_ignored",
+        b"A\x1bP",
+        b"",
+        b"TAIL\x07MORE\x1b\\OK",
+        "AOK",
+        true,
+    );
+
+    // 6. DiscardString (overlong APC) + `TAIL\x07MORE\x1b\\OK`
+    check_case(
+        "qa113_apc_bel_ignored",
+        b"A\x1b_",
+        b"",
+        b"TAIL\x07MORE\x1b\\OK",
+        "AOK",
+        true,
+    );
+
+    // 7. DiscardStringEsc (cut right after lone ESC) + `\\OK` and `[31mOK`
+    check_case("qa113_dcs_esc_st", b"A\x1bP", b"\x1b", b"\\OK", "AOK", true);
+    check_case("qa113_dcs_esc_csi", b"A\x1bP", b"\x1b", b"[31mOK", "AOK", true);
+}
+
+// #114 (limiting): Iterative `process_stream` handles 2048 & 16384 consecutive empty sync frames
+// with zero recursion and zero suffix cloning. (Isolated VmRSS/VmHWM test in tests/rss_overlong_osc.rs.)
+#[test]
+fn test_qa114_many_consecutive_sync_frames_iterative_no_stack_overflow() {
+    for count in [2048usize, 16_384] {
+        let mut payload = Vec::with_capacity(count * 16 + 8);
+        payload.extend_from_slice(b"START:");
+        for _ in 0..count {
+            payload.extend_from_slice(b"\x1b[?2026h\x1b[?2026l");
+        }
+        payload.extend_from_slice(b"END");
+
+        let mut st = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(0));
+        st.process_output(&payload);
+
+        assert!(!st.cleanup_state().sync_output);
+        assert!(st.sync_buffer.is_empty());
+        assert_eq!(line_text(&st, 0), "START:END");
+    }
+}
+

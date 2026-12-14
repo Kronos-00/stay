@@ -62,3 +62,41 @@ fn overlong_unclosed_osc_rss_stays_bounded() {
         );
     }
 }
+
+fn read_vm_hwm_kib() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn consecutive_empty_sync_frames_have_flat_memory_and_no_recursion() {
+    let mut st = ShadowTerminal::new(80, 24, ScrollbackLimit::Lines(0));
+
+    let mut payload = Vec::with_capacity(16_384 * 16 + 16);
+    payload.extend_from_slice(b"HEAD:");
+    for _ in 0..16_384 {
+        payload.extend_from_slice(b"\x1b[?2026h\x1b[?2026l");
+    }
+    payload.extend_from_slice(b"TAIL");
+
+    let hwm_before = read_vm_hwm_kib();
+    for _ in 0..4 {
+        st.process_output(&payload);
+    }
+    assert!(!st.cleanup_state().sync_output);
+
+    if let (Some(before), Some(after)) = (hwm_before, read_vm_hwm_kib()) {
+        // Previously 2048 empty sync frames spiked VmHWM by ~36 MiB; iterative slicing must keep
+        // peak memory growth well below 4 MiB even across 4 x 16,384 = 65,536 sync frames!
+        assert!(
+            after.saturating_sub(before) < 4 * 1024,
+            "VmHWM spiked across 65,536 consecutive empty sync frames: before={before} KiB, after={after} KiB"
+        );
+    }
+}

@@ -64,9 +64,40 @@ pub(crate) struct PendingParserBuffer {
 }
 
 impl PendingParserBuffer {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Bytes to append at the end of `serialize_snapshot()` (after `\x1b[?2026l`) so the
+    /// receiving terminal enters the exact same unfinished parser state as this terminal.
+    ///
+    /// - `Ground`: empty slice.
+    /// - Normal unfinished sequence (`Utf8`/`Escape`/`EscapeIntermediate`/`Csi`/`Osc`/`String`/`StringEsc`):
+    ///   exact buffered raw prefix `&self.buf`.
+    /// - `DiscardOsc`: harmless unallocated OSC introducer `b"\x1b]99999;"` so the outer terminal
+    ///   ignores remaining bytes until `BEL`/`ESC \`/`CAN`/`SUB`/`ESC <other>` without touching
+    ///   window title or hyperlinks while keeping O(1) memory & compact snapshots.
+    /// - `DiscardString`: harmless APC introducer `b"\x1b_"` so the outer terminal ignores `BEL`
+    ///   and body bytes until `ESC \`/`CAN`/`SUB`/`ESC <other>`.
+    /// - `DiscardOscEsc` / `DiscardStringEsc`: lone `b"\x1b"` so a following `\` closes cleanly
+    ///   to `Ground` while a following `[31m` seamlessly starts a CSI sequence.
+    #[inline]
+    pub(crate) fn snapshot_tail(&self) -> &[u8] {
+        match self.state {
+            ParserState::Ground => &[],
+            ParserState::DiscardOsc => b"\x1b]99999;",
+            ParserState::DiscardString => b"\x1b_",
+            ParserState::DiscardOscEsc | ParserState::DiscardStringEsc => b"\x1b",
+            ParserState::Utf8 { .. }
+            | ParserState::Escape
+            | ParserState::EscapeIntermediate
+            | ParserState::Csi
+            | ParserState::Osc
+            | ParserState::String
+            | ParserState::StringEsc => &self.buf,
+        }
     }
 
     #[cfg(test)]

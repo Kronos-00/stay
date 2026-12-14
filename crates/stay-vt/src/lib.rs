@@ -1,7 +1,9 @@
 //! Headless shadow terminal engine, mode sidecar, and lossless ANSI snapshot serializer for `stay`.
 //!
 //! Built directly on top of `alacritty_terminal 0.26.0` (`default-features = false`) with a thin
-//! `vte::ansi::Handler` sidecar (`ShadowHandler`) so there is zero secondary byte-stream parser.
+//! `vte::ansi::Handler` sidecar (`ShadowHandler`) for private/extended terminal modes and a
+//! bounded byte-level `PendingParserBuffer` for mid-sequence cutover continuity and 64 KiB
+//! overlong control-string memory protection.
 
 mod cleanup;
 mod handler;
@@ -173,6 +175,33 @@ fn find_marker(haystack: &[u8], marker: &[u8; 8]) -> Option<usize> {
     haystack.windows(8).position(|w| w == marker)
 }
 
+/// Check if an 8-byte `marker` crosses the boundary between the tail of `prefix` (last <= 7 bytes)
+/// and the head of `suffix` (first <= 7 bytes) using a tiny 14-byte stack window.
+///
+/// Returns `Some(need)` where `need` (`1..=7`) is the exact number of leading bytes from `suffix`
+/// required to complete the earliest boundary-crossing match.
+fn find_boundary_marker(prefix: &[u8], suffix: &[u8], marker: &[u8; 8]) -> Option<usize> {
+    if prefix.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let tail_len = prefix.len().min(7);
+    let head_len = suffix.len().min(7);
+    let mut window = [0u8; 14];
+    window[..tail_len].copy_from_slice(&prefix[prefix.len() - tail_len..]);
+    window[tail_len..tail_len + head_len].copy_from_slice(&suffix[..head_len]);
+    let total = tail_len + head_len;
+    if total < 8 {
+        return None;
+    }
+    for start in 0..tail_len {
+        let end = start + 8;
+        if end <= total && end > tail_len && &window[start..end] == marker {
+            return Some(end - tail_len);
+        }
+    }
+    None
+}
+
 /// Headless shadow terminal tracking full primary+alternate screen contents, bounded scrollback,
 /// and all terminal modes for lossless ANSI snapshot serialization on client reconnect.
 pub struct ShadowTerminal {
@@ -321,39 +350,64 @@ impl ShadowTerminal {
         i
     }
 
-    /// Process an incoming slice that may transition into and out of `?2026h` sync frames.
+    /// Process an incoming slice iteratively (zero recursion, zero suffix cloning), transitioning
+    /// cleanly into and out of `?2026h` synchronized update frames.
+    ///
+    /// When `ESU_CSI` (`\x1b[?2026l`) closes a sync frame, `ESU_CSI` itself is forwarded at the
+    /// end of the flushed frame so `vte::ansi::Processor` and `PendingParserBuffer` execute its
+    /// `\x1b` cancellation/termination of any truncated CSI/OSC/UTF-8/DCS sequence inside the frame.
     fn process_stream(&mut self, mut remaining: &[u8]) {
         while !remaining.is_empty() {
             if self.sync_deadline.is_some() {
-                let avail = MAX_SYNC_BUFFER_BYTES.saturating_sub(self.sync_buffer.len());
-                let take = remaining.len().min(avail.max(1));
-                let old_len = self.sync_buffer.len();
-                self.sync_buffer.extend_from_slice(&remaining[..take]);
-                remaining = &remaining[take..];
-
-                let search_start = old_len.saturating_sub(ESU_CSI.len() - 1);
-                if let Some(rel_esu) = find_marker(&self.sync_buffer[search_start..], ESU_CSI) {
-                    let esu_idx = search_start + rel_esu;
-                    let committed = self.sync_buffer[..esu_idx].to_vec();
-                    let tail_after_esu = self.sync_buffer[esu_idx + ESU_CSI.len()..].to_vec();
-                    self.sync_buffer.clear();
+                // 1. Check whether `ESU_CSI` spans the boundary between `sync_buffer` and `remaining`.
+                if let Some(need) = find_boundary_marker(&self.sync_buffer, remaining, ESU_CSI) {
+                    self.sync_buffer.extend_from_slice(&remaining[..need]);
+                    remaining = &remaining[need..];
+                    let frame = std::mem::take(&mut self.sync_buffer);
                     self.sync_deadline = None;
                     self.sidecar.sync_output = false;
+                    self.feed_committed_bytes(&frame, false);
+                    continue;
+                }
 
-                    // Flush bytes inside the closed sync frame (ignoring nested BSU markers).
-                    self.feed_committed_bytes(&committed, false);
+                // 2. Check within the remaining capacity budget for `ESU_CSI` directly on `remaining`.
+                let avail = MAX_SYNC_BUFFER_BYTES.saturating_sub(self.sync_buffer.len());
+                if avail == 0 {
+                    self.force_stop_sync();
+                    continue;
+                }
 
-                    // Process any bytes that appeared after `\x1b[?2026l` in the same chunk.
-                    if !tail_after_esu.is_empty() {
-                        self.process_stream(&tail_after_esu);
+                let scan_len = remaining.len().min(avail);
+                let chunk = &remaining[..scan_len];
+
+                if let Some(rel_esu) = find_marker(chunk, ESU_CSI) {
+                    let end = rel_esu + ESU_CSI.len();
+                    self.sync_deadline = None;
+                    self.sidecar.sync_output = false;
+                    if self.sync_buffer.is_empty() {
+                        // Fast zero-allocation slice path when the entire sync frame is in `remaining`.
+                        self.feed_committed_bytes(&remaining[..end], false);
+                    } else {
+                        self.sync_buffer.extend_from_slice(&remaining[..end]);
+                        let frame = std::mem::take(&mut self.sync_buffer);
+                        self.feed_committed_bytes(&frame, false);
                     }
-                } else {
-                    if find_marker(&self.sync_buffer[search_start..], BSU_CSI).is_some() {
-                        self.sync_deadline = Some(Instant::now() + SYNC_UPDATE_TIMEOUT);
-                    }
-                    if self.sync_buffer.len() >= MAX_SYNC_BUFFER_BYTES {
-                        self.force_stop_sync();
-                    }
+                    remaining = &remaining[end..];
+                    continue;
+                }
+
+                // 3. No `ESU_CSI` yet: refresh deadline if `BSU_CSI` appeared (including cross-boundary).
+                if find_boundary_marker(&self.sync_buffer, chunk, BSU_CSI).is_some()
+                    || find_marker(chunk, BSU_CSI).is_some()
+                {
+                    self.sync_deadline = Some(Instant::now() + SYNC_UPDATE_TIMEOUT);
+                }
+
+                self.sync_buffer.extend_from_slice(chunk);
+                remaining = &remaining[scan_len..];
+
+                if self.sync_buffer.len() >= MAX_SYNC_BUFFER_BYTES {
+                    self.force_stop_sync();
                 }
             } else {
                 let consumed = self.feed_committed_bytes(remaining, true);
@@ -451,7 +505,7 @@ impl ShadowTerminal {
             &mut self.term,
             &mut self.sidecar,
             &self.sync_buffer,
-            self.pending_parser.as_bytes(),
+            self.pending_parser.snapshot_tail(),
         )
     }
 
