@@ -116,3 +116,7 @@ To keep `stay` transparent, reliable, and minimal, the following multiplexer fea
 - Custom scrollback/copy-mode UI or custom mouse/clipboard systems
 - Complex prefix keybinding layers, themes, or plugin systems
 - On-disk output logging, multi-user session sharing, GUI, or reboot recovery
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

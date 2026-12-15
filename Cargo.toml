@@ -7,7 +7,7 @@ name = "stay"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight transparent Linux terminal session persistence CLI"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 stay-vt = { path = "crates/stay-vt" }
